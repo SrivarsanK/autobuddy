@@ -1,24 +1,39 @@
 [package]
 name = "autobuddy"
-version = "0.1.0"
-edition = "2021"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Lean single-binary Rust server watchdog, command wrapper, and allowlisted self-healer with Telegram ChatOps"
+license = "Apache-2.0"
+repository = "https://github.com/SrivarsanK/autobuddy"
+readme = "README.md"
+keywords = ["monitoring", "systemd", "telegram", "watchdog", "devops"]
+categories = ["command-line-utilities", "os::linux-apis"]
 
 [dependencies]
-tokio = { version = "1.0", features = ["full"] }
-teloxide = { version = "0.13", features = ["macros"] }
-sysinfo = "0.30"
-serde = { version = "1.0", features = ["derive"] }
-toml = "0.8"
-clap = { version = "4.0", features = ["derive"] }
 anyhow = "1.0"
-async-trait = "0.1"
-notify = "6.1"
-futures = "0.3"
-simple_logger = "5.0"
-tempfile = "3.8"
-log = "0.4"
+clap = { version = "4.6", features = ["derive", "env"] }
 dotenvy = "0.15.7"
+regex = "1.13"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.11"
+subtle = "2.6"
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
+teloxide = { version = "0.17", default-features = false, features = ["macros", "rustls", "ctrlc_handler"] }
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "fs", "io-util"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-systemd-journal-logger = "0.4"
-sd-notify = "0.4"
+sd-notify = "0.5"
+tracing-journald = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

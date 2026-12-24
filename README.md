@@ -1,80 +1,105 @@
-# 🤖 AUTOBUDDY
+# autobuddy
+
 ![autobuddy Hero](assets/readme/hero.png)
 
-> **The Autonomous System Guardian.**  
-> Never let your production services stay down again. `autobuddy` is a high-performance Rust daemon that monitors your system and heals it when things go wrong—all while keeping you in the loop via Telegram.
+> Lean, single-binary Rust server watchdog, command wrapper, and allowlisted self-healer with locked-down Telegram ChatOps.
 
----
+`autobuddy` monitors CPU, RAM, real disk mount usage, local processes, `systemd` units, HTTP `/healthz` endpoints, and SSH auth logs with minimal memory overhead, while giving you a hardened Telegram control plane to check host health or trigger allowlisted service restarts from your phone.
 
-## ✨ Features
+## Key Capabilities (v1.0)
 
-### 🛡️ Real-Time Monitoring
-Continuously tracks CPU, RAM, Disk usage, and the health of critical processes. Built for speed and reliability using Rust.
+- **Real Resource Telemetry:** Targeted `sysinfo` polling for CPU, RAM, and actual mounted disk utilization (`sysinfo::Disks`) without expensive full-system scans.
+- **Cross-Platform Service & HTTP Watchers:** Tracks local processes, async `systemd` unit states (`systemctl is-active --quiet`), HTTP health probes with strict timeouts, and optional outbound dead-man's-switch heartbeats (e.g. Healthchecks.io).
+- **Non-Destructive SSH Log Tailer:** Rotation- and truncation-aware reader for `/var/log/auth.log` using safe regex matching. Never modifies or deletes log files.
+- **Allowlisted Self-Healing with Circuit Breaker:** `auto_heal` defaults to `false`. Both auto-heal and `/heal <pin> <unit>` enforce strict unit-name validation (`^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$`), an explicit `healer.allowed_heal_units` allowlist, async non-blocking execution with timeouts, exponential backoff, max-restarts circuit breaker, and persisted cooldown state across daemon restarts.
+- **Hardened Telegram Control Plane:** Strict `allowed_chat_ids` allowlist drops every unauthorized chat silently, Master PIN verification uses constant-time SHA-256 comparison (`subtle`) with 5-attempt brute-force lockout, secrets are never written back to `autobuddy.toml` (`#[serde(skip_serializing)]`), and dynamic MarkdownV2 output is escaped cleanly.
+- **Command Wrapper (`autobuddy watch -- <cmd>`):** Wraps long builds, backups, or scripts with dangerous-command rules, live output streaming, bounded tail capture, exit-code preservation, error diagnosis hints, and optional Telegram alerting.
 
-### 💊 Autonomous Healing
-![Self-Healing Illustration](assets/readme/healing.png)
-When a critical service crashes, `autobuddy` doesn't just alert you—it **fixes it**. It automatically attempts to restart the service and verifies its stability in the background.
+## Security Model
 
-### 📲 Remote Governance
-Manage your machine from anywhere.
-- **Interactive Alerts**: Get notified on Telegram with actionable choices.
-- **Manual Oversight**: Use `/heal` to authorize restarts for specific services.
-- **Live Status**: Send `/status` to see real-time system metrics.
+1. **Zero Secret Persistence:** `TELEGRAM_BOT_TOKEN` and `MASTER_PIN` are read only from environment variables (or a `0600` `.env` / `/etc/autobuddy/autobuddy.env` file). `Config::save()` never serializes secrets back into `autobuddy.toml`, and `autobuddy validate` rejects configs containing plaintext secrets.
+2. **Fail-Closed Authorization:** Every Telegram command (`/help`, `/ping`, `/status`, `/mode`, `/heal`) requires `msg.chat.id` to be present in `allowed_chat_ids` (or `TELEGRAM_ALLOWED_CHAT_IDS`). `/mode` and `/heal` additionally require constant-time PIN verification with lockout after 5 failures.
+3. **No Arbitrary Shell Execution:** Healing executes `systemctl restart -- <unit>` directly via `tokio::process::Command` without a shell, strictly restricted to validated names inside `healer.allowed_heal_units`.
+4. **Memory Safety:** Built with `#![forbid(unsafe_code)]` on Rust Edition 2024.
 
-### 🔒 Secure by Design
-Sensitive credentials stay in your `.env` file, and manual interventions require a **Master PIN** to prevent unauthorized access.
+## Quick Start
 
----
+### Option 1: Build from Source
 
-## 🚀 Quick Start
-
-### 1. Prerequisites
-- **Rust Toolchain**: `latest stable`
-- **Linux Environment**: (Optimized for `systemd`)
-
-### 2. Installation
-Clone the repo and build:
 ```bash
 git clone https://github.com/SrivarsanK/autobuddy.git
 cd autobuddy
-cargo build --release
+cargo build --release --locked
 ```
 
-### 3. Configuration
-Rename `.env.example` (or create a `.env`) and add your Telegram bot token:
-```env
-TELEGRAM_BOT_TOKEN=your_token_here
-MASTER_PIN=your_custom_pin
+### Option 2: Linux systemd Installer
+
+```bash
+chmod +x scripts/install.sh
+./scripts/install.sh --from-source
+# Or download prebuilt checksummed release binaries once a tag is published:
+./scripts/install.sh
 ```
 
-Modify `autobuddy.toml` to define your critical processes:
-```toml
-[watchers]
-critical_processes = ["postgres", "nginx"]
-auto_heal = true
+### Initialize & Validate Configuration
+
+```bash
+# Generate a clean autobuddy.toml and mode-0600 .env template
+autobuddy init
+
+# Edit .env with TELEGRAM_BOT_TOKEN, MASTER_PIN, and TELEGRAM_ALLOWED_CHAT_IDS
+# Validate configuration and security posture
+autobuddy validate --config autobuddy.toml
+
+# Run local host diagnostics and live status snapshot
+autobuddy doctor --config autobuddy.toml
+autobuddy status --config autobuddy.toml
+
+# Run a single non-networked dry-run pass
+autobuddy run --dry-run --config autobuddy.toml
+
+# Wrap any build or operational command
+autobuddy watch -- cargo test
+autobuddy watch --notify -- ./scripts/backup.sh
 ```
 
----
+### Start the Daemon
 
-## 🛠️ Architecture
+```bash
+# Ensure TELEGRAM_BOT_TOKEN, MASTER_PIN, and allowed_chat_ids are set
+autobuddy validate --config autobuddy.toml --require-telegram
+autobuddy run --config autobuddy.toml
+```
 
-`autobuddy` is architected for modularity:
-- **AlertEngine**: Smart filtering and cooldowns to prevent alert fatigue.
-- **Watchers**: Modular system for process, disk, and CPU monitoring.
-- **TelegramBot**: An interactive command-and-control interface.
+## Telegram Commands
 
----
+| Command | Auth Required | Behavior |
+|---|---|---|
+| `/help` | Authorized `chat_id` | Lists supported bot commands |
+| `/ping` | Authorized `chat_id` | Confirms daemon liveness |
+| `/status` | Authorized `chat_id` | Reports uptime, CPU, RAM, and max disk usage |
+| `/mode <pin> <silent\|normal\|chatty>` | Authorized `chat_id` + Master PIN | Updates and persists alert verbosity without writing secrets |
+| `/heal <pin> <unit>` | Authorized `chat_id` + Master PIN + Allowlist | Restarts an allowlisted systemd unit under circuit-breaker limits |
 
-## 📈 Roadmap
+## Docker Usage
 
-- [x] **Milestone 1**: Core Engine & Resource Monitoring
-- [x] **Milestone 2**: Process Watchers
-- [x] **Milestone 3**: Systemd Integration
-- [x] **Milestone 4**: Remote Commands (/ping, /status)
-- [x] **Milestone 5**: The Healer (Auto-healing & Manual Interventions)
-- [ ] **Milestone 6**: History & Analytics Dashboard
+Container builds use a multi-stage `rust:1.97-slim-bookworm` + `gcr.io/distroless/cc-debian12:nonroot` image for HTTP probe, process, and command-wrapper deployments:
 
----
+```bash
+docker build -t autobuddy:local .
+docker run --rm --env-file .env \
+  -v "$(pwd)/autobuddy.toml:/etc/autobuddy/autobuddy.toml:ro" \
+  autobuddy:local
+```
 
-## 📄 License
-This project is licensed under the Apache 2.0 License.
+## Development & Verification
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

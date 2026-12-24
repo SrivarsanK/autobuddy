@@ -1,21 +1,35 @@
+use crate::auth::{AuthGuard, PinVerdict};
+use crate::event::{Event, Severity};
+use crate::telemetry::{SystemSnapshot, collect_one_shot_snapshot};
+use std::sync::Arc;
 use teloxide::prelude::*;
+use teloxide::types::ParseMode;
 use teloxide::utils::command::BotCommands;
-use crate::event::Severity;
-use sysinfo::System;
-use tokio::sync::mpsc;
+use teloxide::utils::markdown::escape as md_escape;
+use tokio::sync::{Mutex, mpsc};
+use tracing::warn;
 
 #[derive(BotCommands, Clone)]
-#[command(rename_rule = "lowercase", description = "These commands are supported:")]
+#[command(
+    rename_rule = "lowercase",
+    description = "Supported autobuddy commands:"
+)]
 pub enum Command {
-    #[command(description = "display this text.")]
+    #[command(description = "Display this help message.")]
     Help,
-    #[command(description = "check if buddy is awake.")]
+    #[command(description = "Check whether autobuddy is online.")]
     Ping,
-    #[command(description = "get system status and uptime.")]
+    #[command(description = "Show live CPU, RAM, Disk, and uptime status.")]
     Status,
-    #[command(description = "change buddy personality mode.", parse_with = "split")]
+    #[command(
+        description = "Change alert verbosity: /mode <pin> <silent|normal|chatty>",
+        parse_with = "split"
+    )]
     Mode { pin: String, name: String },
-    #[command(description = "manually authorize a service restart.", parse_with = "split")]
+    #[command(
+        description = "Manually restart an allowlisted unit: /heal <pin> <unit>",
+        parse_with = "split"
+    )]
     Heal { pin: String, name: String },
 }
 
@@ -43,69 +57,193 @@ impl TelegramBot {
 
     pub async fn send_alert(&self, message: &str, severity: Severity) -> anyhow::Result<()> {
         let prefix = match severity {
-            Severity::Critical => "🚨 CRITICAL: ",
-            Severity::Warning => "⚠️ WARNING: ",
-            Severity::Info => "ℹ️ INFO: ",
+            Severity::Critical => "[CRITICAL] ",
+            Severity::Warning => "[WARNING] ",
+            Severity::Info => "[INFO] ",
         };
 
-        let full_msg = format!("{}{}", prefix, message);
+        let full_msg = format!("{prefix}{message}");
         self.bot.send_message(self.chat_id, full_msg).await?;
         Ok(())
     }
 
+    pub async fn verify_credentials(&self) -> anyhow::Result<String> {
+        let me = self.bot.get_me().await?;
+        Ok(me.username().to_string())
+    }
+
     pub async fn handle_command(
-        bot: Bot, 
-        msg: Message, 
-        cmd: Command, 
-        tx: &mpsc::Sender<crate::event::Event>,
-        master_pin: &str,
+        bot: Bot,
+        msg: Message,
+        cmd: Command,
+        tx: &mpsc::Sender<Event>,
+        auth: Arc<Mutex<AuthGuard>>,
+        disk_mounts: Arc<Vec<String>>,
     ) -> ResponseResult<()> {
+        let incoming_chat_id = msg.chat.id.0;
+
+        // Hard authorization gate: silently drop commands from any non-allowlisted chat ID.
+        {
+            let guard = auth.lock().await;
+            if !guard.is_chat_authorized(incoming_chat_id) {
+                warn!(
+                    chat_id = incoming_chat_id,
+                    "Dropped Telegram command from unauthorized chat_id"
+                );
+                return Ok(());
+            }
+        }
+
         match cmd {
             Command::Help => {
-                bot.send_message(msg.chat.id, Command::descriptions().to_string()).await?;
+                bot.send_message(msg.chat.id, Command::descriptions().to_string())
+                    .await?;
             }
             Command::Ping => {
-                bot.send_message(msg.chat.id, "I'm awake and watching your back! 🫡").await?;
+                bot.send_message(msg.chat.id, "autobuddy is online and monitoring.")
+                    .await?;
             }
             Command::Status => {
-                let mut sys = System::new_all();
-                sys.refresh_all();
-                
-                let uptime_secs = System::uptime();
-                let days = uptime_secs / 86400;
-                let hours = (uptime_secs % 86400) / 3600;
-                let minutes = (uptime_secs % 3600) / 60;
-                
-                let status_msg = format!(
-                    "📊 *System Status*\n\n\
-                    ⏱ *Uptime:* {}d {}h {}m\n\
-                    🧠 *RAM:* {}/{} MB",
-                    days, hours, minutes,
-                    sys.used_memory() / 1024 / 1024,
-                    sys.total_memory() / 1024 / 1024
-                );
-                
-                bot.send_message(msg.chat.id, status_msg).parse_mode(teloxide::types::ParseMode::MarkdownV2).await?;
+                let mounts = Arc::clone(&disk_mounts);
+                let snapshot_res =
+                    tokio::task::spawn_blocking(move || collect_one_shot_snapshot(&mounts)).await;
+                match snapshot_res {
+                    Ok(Ok(snapshot)) => {
+                        let status_md = format_status_markdown(&snapshot);
+                        bot.send_message(msg.chat.id, status_md)
+                            .parse_mode(ParseMode::MarkdownV2)
+                            .await?;
+                    }
+                    _ => {
+                        bot.send_message(msg.chat.id, "Failed to collect system telemetry.")
+                            .await?;
+                    }
+                }
             }
             Command::Mode { pin, name } => {
-                if pin != master_pin {
-                    bot.send_message(msg.chat.id, "⛔ *Invalid Master PIN\\.*\nAccess denied\\.").parse_mode(teloxide::types::ParseMode::MarkdownV2).await?;
-                } else {
-                    let _ = tx.send(crate::event::Event::ModeChange { name: name.clone() }).await;
-                    bot.send_message(msg.chat.id, format!("Buddy personality mode update requested: *{}*\\.\\.\\.", name))
-                       .parse_mode(teloxide::types::ParseMode::MarkdownV2).await?;
+                let verdict = {
+                    let mut guard = auth.lock().await;
+                    guard.verify_pin(incoming_chat_id, &pin)
+                };
+                match verdict {
+                    PinVerdict::Accepted => {
+                        let _ = tx.send(Event::ModeChange { name: name.clone() }).await;
+                        let reply = format_mode_ack_markdown(&name);
+                        bot.send_message(msg.chat.id, reply)
+                            .parse_mode(ParseMode::MarkdownV2)
+                            .await?;
+                    }
+                    other => {
+                        bot.send_message(msg.chat.id, format_pin_rejection(&other))
+                            .await?;
+                    }
                 }
             }
             Command::Heal { pin, name } => {
-                if pin != master_pin {
-                    bot.send_message(msg.chat.id, "⛔ *Invalid Master PIN\\.*\nHealing authority denied\\.").parse_mode(teloxide::types::ParseMode::MarkdownV2).await?;
-                } else {
-                    let _ = tx.send(crate::event::Event::HealRequest { name: name.clone() }).await;
-                    bot.send_message(msg.chat.id, format!("Buddy Intervention: Healing authorization received for *{}*\\.", name))
-                       .parse_mode(teloxide::types::ParseMode::MarkdownV2).await?;
+                let verdict = {
+                    let mut guard = auth.lock().await;
+                    guard.verify_pin(incoming_chat_id, &pin)
+                };
+                match verdict {
+                    PinVerdict::Accepted => {
+                        let _ = tx.send(Event::HealRequest { name: name.clone() }).await;
+                        let reply = format_heal_ack_markdown(&name);
+                        bot.send_message(msg.chat.id, reply)
+                            .parse_mode(ParseMode::MarkdownV2)
+                            .await?;
+                    }
+                    other => {
+                        bot.send_message(msg.chat.id, format_pin_rejection(&other))
+                            .await?;
+                    }
                 }
             }
-        };
+        }
+
         Ok(())
+    }
+}
+
+pub fn format_status_markdown(snapshot: &SystemSnapshot) -> String {
+    let days = snapshot.uptime_secs / 86_400;
+    let hours = (snapshot.uptime_secs % 86_400) / 3_600;
+    let minutes = (snapshot.uptime_secs % 3_600) / 60;
+
+    let uptime = md_escape(&format!("{days}d {hours}h {minutes}m"));
+    let cpu = md_escape(&format!("{:.1}%", snapshot.cpu_pct));
+    let ram = md_escape(&format!(
+        "{:.1}% ({}/{} MiB)",
+        snapshot.ram_pct,
+        snapshot.ram_used_bytes / 1024 / 1024,
+        snapshot.ram_total_bytes / 1024 / 1024
+    ));
+    let disk_mount = snapshot.max_disk_mount.as_deref().unwrap_or("n/a");
+    let disk = md_escape(&format!("{:.1}% ({disk_mount})", snapshot.max_disk_pct));
+
+    format!(
+        "*System Status*\n\n\
+         *Uptime:* {uptime}\n\
+         *CPU:* {cpu}\n\
+         *RAM:* {ram}\n\
+         *Disk:* {disk}"
+    )
+}
+
+pub fn format_mode_ack_markdown(mode_name: &str) -> String {
+    let escaped = md_escape(mode_name);
+    format!("Mode update requested: *{escaped}*")
+}
+
+pub fn format_heal_ack_markdown(unit_name: &str) -> String {
+    let escaped = md_escape(unit_name);
+    format!("Heal authorization received for *{escaped}*\\.")
+}
+
+pub fn format_pin_rejection(verdict: &PinVerdict) -> String {
+    match verdict {
+        PinVerdict::Invalid { remaining_attempts } => {
+            format!("Access denied: invalid Master PIN ({remaining_attempts} attempts remaining).")
+        }
+        PinVerdict::LockedOut { retry_after_secs } => {
+            format!(
+                "Access temporarily locked due to failed PIN attempts. Retry in {retry_after_secs}s."
+            )
+        }
+        PinVerdict::UnauthorizedChat => "Unauthorized chat.".to_string(),
+        PinVerdict::Accepted => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::DiskSnapshot;
+
+    #[test]
+    fn markdown_v2_escapes_special_characters_in_unit_names_and_status() {
+        let heal_msg = format_heal_ack_markdown("my_app-1.service");
+        assert!(heal_msg.contains(r"my\_app\-1\.service"));
+
+        let mode_msg = format_mode_ack_markdown("silent+mode[1]");
+        assert!(mode_msg.contains(r"silent\+mode\[1\]"));
+
+        let snap = SystemSnapshot {
+            cpu_pct: 23.4,
+            ram_used_bytes: 512 * 1024 * 1024,
+            ram_total_bytes: 2048 * 1024 * 1024,
+            ram_pct: 25.0,
+            max_disk_pct: 61.5,
+            max_disk_mount: Some("/var/lib_data".to_string()),
+            disks: vec![DiskSnapshot {
+                mount_point: "/var/lib_data".to_string(),
+                used_bytes: 615,
+                total_bytes: 1000,
+                used_pct: 61.5,
+            }],
+            uptime_secs: 90_060,
+        };
+        let status = format_status_markdown(&snap);
+        assert!(status.contains(r"23\.4%"));
+        assert!(status.contains(r"/var/lib\_data"));
     }
 }

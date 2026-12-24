@@ -1,15 +1,15 @@
+pub mod auth_log;
+pub mod service;
 pub mod syshealth;
-pub mod terminal;
-pub mod build;
-pub mod sentinel;
-pub mod process;
 
 use crate::event::Event;
-use async_trait::async_trait;
+use std::future::Future;
+use std::pin::Pin;
 use tokio::sync::mpsc;
 
-#[async_trait]
+pub type WatcherFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+
 pub trait Watcher: Send + Sync {
     fn name(&self) -> &'static str;
-    async fn run(&self, tx: mpsc::Sender<Event>) -> anyhow::Result<()>;
+    fn run<'a>(&'a self, tx: mpsc::Sender<Event>) -> WatcherFuture<'a>;
 }

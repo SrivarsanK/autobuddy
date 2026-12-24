@@ -1,90 +1,784 @@
+use crate::healer::is_valid_unit_name;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("failed to serialize config: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("failed to write config file {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Config {
-    pub telegram: TelegramConfig,
+    #[serde(default)]
     pub buddy_mode: BuddyMode,
+    #[serde(default)]
+    pub telegram: TelegramConfig,
+    #[serde(default)]
     pub thresholds: Thresholds,
+    #[serde(default)]
     pub watchers: Watchers,
+    #[serde(default)]
+    pub healer: HealerConfig,
+    #[serde(default)]
     pub rules: Rules,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_probes: Vec<HttpProbeConfig>,
+    #[serde(skip)]
+    plaintext_secrets_in_file: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            buddy_mode: BuddyMode::Normal,
+            telegram: TelegramConfig::default(),
+            thresholds: Thresholds::default(),
+            watchers: Watchers::default(),
+            healer: HealerConfig::default(),
+            rules: Rules::default(),
+            http_probes: Vec::new(),
+            plaintext_secrets_in_file: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum BuddyMode {
     Silent,
+    #[default]
     Normal,
     Chatty,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
-#[allow(dead_code)]
 pub struct TelegramConfig {
-    #[serde(default)]
+    /// Loaded from TELEGRAM_BOT_TOKEN env var. Never serialized back to TOML.
+    #[serde(default, skip_serializing)]
     pub bot_token: String,
-    pub chat_id: i64,
+    /// Explicit allowlist of numeric Telegram chat IDs permitted to interact with this bot.
     #[serde(default)]
+    pub allowed_chat_ids: Vec<i64>,
+    /// Legacy single chat_id field accepted for backwards compatibility; merged into effective_chat_ids().
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<i64>,
+    /// Loaded from MASTER_PIN env var. Never serialized back to TOML.
+    #[serde(default, skip_serializing)]
     pub master_pin: String,
 }
 
+impl TelegramConfig {
+    /// Returns deduplicated, non-zero authorized chat IDs.
+    pub fn effective_chat_ids(&self) -> Vec<i64> {
+        let mut set = BTreeSet::new();
+        for &id in &self.allowed_chat_ids {
+            if id != 0 {
+                set.insert(id);
+            }
+        }
+        if let Some(id) = self.chat_id
+            && id != 0
+        {
+            set.insert(id);
+        }
+        set.into_iter().collect()
+    }
+
+    /// Primary destination chat ID for outbound proactive alerts.
+    pub fn primary_chat_id(&self) -> Option<i64> {
+        self.allowed_chat_ids
+            .iter()
+            .copied()
+            .find(|&id| id != 0)
+            .or_else(|| self.chat_id.filter(|&id| id != 0))
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[allow(dead_code)]
 pub struct Thresholds {
+    #[serde(default = "default_cpu_pct")]
     pub cpu_pct: f32,
+    #[serde(default = "default_ram_pct")]
     pub ram_pct: f32,
+    #[serde(default = "default_disk_pct")]
     pub disk_pct: f32,
+    #[serde(default = "default_alert_cooldown_secs")]
     pub alert_cooldown_secs: u64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            cpu_pct: default_cpu_pct(),
+            ram_pct: default_ram_pct(),
+            disk_pct: default_disk_pct(),
+            alert_cooldown_secs: default_alert_cooldown_secs(),
+        }
+    }
+}
+
+fn default_cpu_pct() -> f32 {
+    85.0
+}
+fn default_ram_pct() -> f32 {
+    90.0
+}
+fn default_disk_pct() -> f32 {
+    80.0
+}
+fn default_alert_cooldown_secs() -> u64 {
+    300
+}
+fn default_true() -> bool {
+    true
+}
+fn default_syshealth_interval_secs() -> u64 {
+    30
+}
+fn default_service_interval_secs() -> u64 {
+    10
+}
+fn default_auth_log_path() -> String {
+    "/var/log/auth.log".to_string()
+}
+fn default_heartbeat_interval_secs() -> u64 {
+    60
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Watchers {
+    #[serde(default = "default_true")]
     pub syshealth: bool,
-    pub process: bool,
-    pub terminal: bool,
-    pub build: bool,
-    pub sentinel: bool,
-    pub auto_heal: bool,
+    #[serde(default = "default_syshealth_interval_secs")]
+    pub syshealth_interval_secs: u64,
+    #[serde(default)]
+    pub disk_mounts: Vec<String>,
+    #[serde(default = "default_true")]
+    pub service: bool,
+    #[serde(default = "default_service_interval_secs")]
+    pub service_interval_secs: u64,
+    #[serde(default)]
     pub critical_processes: Vec<String>,
+    #[serde(default)]
+    pub systemd_units: Vec<String>,
+    #[serde(default)]
+    pub auth_log: bool,
+    #[serde(default = "default_auth_log_path")]
+    pub auth_log_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_url: Option<String>,
+    #[serde(default = "default_heartbeat_interval_secs")]
+    pub heartbeat_interval_secs: u64,
+    // Legacy v0.1 watcher flags accepted during deserialization so older configs never crash.
+    #[serde(default, skip_serializing)]
+    pub auto_heal: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub process: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub sentinel: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub terminal: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub build: Option<bool>,
+}
+
+impl Default for Watchers {
+    fn default() -> Self {
+        Self {
+            syshealth: true,
+            syshealth_interval_secs: default_syshealth_interval_secs(),
+            disk_mounts: Vec::new(),
+            service: true,
+            service_interval_secs: default_service_interval_secs(),
+            critical_processes: Vec::new(),
+            systemd_units: Vec::new(),
+            auth_log: false,
+            auth_log_path: default_auth_log_path(),
+            heartbeat_url: None,
+            heartbeat_interval_secs: default_heartbeat_interval_secs(),
+            auto_heal: None,
+            process: None,
+            sentinel: None,
+            terminal: None,
+            build: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct HealerConfig {
+    #[serde(default)]
+    pub auto_heal: bool,
+    #[serde(default)]
+    pub allowed_heal_units: Vec<String>,
+    #[serde(default = "default_max_restarts")]
+    pub max_restarts: u32,
+    #[serde(default = "default_window_secs")]
+    pub window_secs: u64,
+    #[serde(default = "default_base_backoff_secs")]
+    pub base_backoff_secs: u64,
+    #[serde(default = "default_max_backoff_secs")]
+    pub max_backoff_secs: u64,
+    #[serde(default = "default_command_timeout_secs")]
+    pub command_timeout_secs: u64,
+    #[serde(default = "default_verify_delay_secs")]
+    pub verify_delay_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_path: Option<PathBuf>,
+}
+
+impl Default for HealerConfig {
+    fn default() -> Self {
+        Self {
+            auto_heal: false,
+            allowed_heal_units: Vec::new(),
+            max_restarts: default_max_restarts(),
+            window_secs: default_window_secs(),
+            base_backoff_secs: default_base_backoff_secs(),
+            max_backoff_secs: default_max_backoff_secs(),
+            command_timeout_secs: default_command_timeout_secs(),
+            verify_delay_secs: default_verify_delay_secs(),
+            state_path: None,
+        }
+    }
+}
+
+fn default_max_restarts() -> u32 {
+    3
+}
+fn default_window_secs() -> u64 {
+    900
+}
+fn default_base_backoff_secs() -> u64 {
+    30
+}
+fn default_max_backoff_secs() -> u64 {
+    300
+}
+fn default_command_timeout_secs() -> u64 {
+    15
+}
+fn default_verify_delay_secs() -> u64 {
+    5
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct HttpProbeConfig {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_expected_status")]
+    pub expected_status: u16,
+    #[serde(default = "default_http_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_expected_status() -> u16 {
+    200
+}
+fn default_http_timeout_secs() -> u64 {
+    5
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Rules {
+    #[serde(default = "default_dangerous_commands")]
     pub dangerous_commands: Vec<String>,
+    #[serde(default = "default_true")]
     pub block_on_match: bool,
 }
 
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            dangerous_commands: default_dangerous_commands(),
+            block_on_match: true,
+        }
+    }
+}
+
+fn default_dangerous_commands() -> Vec<String> {
+    vec![
+        "rm -rf".to_string(),
+        "dd if=".to_string(),
+        "mkfs".to_string(),
+        ":(){:|:&};:".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ValidationReport {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub has_telegram_credentials: bool,
+}
+
+impl ValidationReport {
+    pub fn is_valid(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
 
 impl Config {
-    pub fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
-        let content = fs::read_to_string(path)?;
-        let mut config: Config = toml::from_str(&content)?;
-        
-        // Load secrets from environment variables if present
-        if let Ok(token) = std::env::var("TELEGRAM_BOT_TOKEN") {
-            config.telegram.bot_token = token;
+    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        Self::load_with_env(path, |key| std::env::var(key).ok())
+    }
+
+    pub fn load_with_env<P, F>(path: P, env_fn: F) -> Result<Self, ConfigError>
+    where
+        P: AsRef<Path>,
+        F: Fn(&str) -> Option<String>,
+    {
+        let path_ref = path.as_ref();
+        let content = fs::read_to_string(path_ref).map_err(|source| ConfigError::Read {
+            path: path_ref.to_path_buf(),
+            source,
+        })?;
+
+        let mut config: Config = toml::from_str(&content).map_err(|source| ConfigError::Parse {
+            path: path_ref.to_path_buf(),
+            source,
+        })?;
+
+        if !config.telegram.bot_token.trim().is_empty() {
+            config
+                .plaintext_secrets_in_file
+                .push("telegram.bot_token".to_string());
         }
-        if let Ok(pin) = std::env::var("MASTER_PIN") {
-            config.telegram.master_pin = pin;
+        if !config.telegram.master_pin.trim().is_empty() {
+            config
+                .plaintext_secrets_in_file
+                .push("telegram.master_pin".to_string());
+        }
+
+        // Overlay secrets and chat allowlist from environment variables.
+        if let Some(token) = env_fn("TELEGRAM_BOT_TOKEN").filter(|s| !s.trim().is_empty()) {
+            config.telegram.bot_token = token.trim().to_string();
+        }
+        if let Some(pin) = env_fn("MASTER_PIN").filter(|s| !s.trim().is_empty()) {
+            config.telegram.master_pin = pin.trim().to_string();
+        }
+        if let Some(raw_ids) = env_fn("TELEGRAM_ALLOWED_CHAT_IDS") {
+            for part in raw_ids.split(',') {
+                let trimmed = part.trim();
+                if let Ok(id) = trimmed.parse::<i64>()
+                    && id != 0
+                    && !config.telegram.allowed_chat_ids.contains(&id)
+                {
+                    config.telegram.allowed_chat_ids.push(id);
+                }
+            }
+        }
+
+        // Honor legacy watchers.auto_heal if explicitly enabled in older configs.
+        if config.watchers.auto_heal == Some(true) {
+            config.healer.auto_heal = true;
+        }
+        if config.watchers.process == Some(true) {
+            config.watchers.service = true;
         }
 
         Ok(config)
     }
 
-    pub fn save<P: AsRef<Path>>(&self, path: P) -> anyhow::Result<()> {
-        use std::io::Write;
-        
-        let path = path.as_ref();
-        let dir = path.parent().unwrap_or(Path::new("."));
-        
-        // Use a temporary file in the same directory to ensure atomic rename
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    /// Saves configuration atomically. Secret fields (`bot_token`, `master_pin`) are marked
+    /// `#[serde(skip_serializing)]` and are never written to disk.
+    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
+        let path_ref = path.as_ref();
+        let dir = match path_ref.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+
+        let mut temp =
+            tempfile::NamedTempFile::new_in(dir).map_err(|source| ConfigError::Write {
+                path: path_ref.to_path_buf(),
+                source,
+            })?;
+
         let toml_string = toml::to_string_pretty(self)?;
-        
-        temp.write_all(toml_string.as_bytes())?;
-        temp.persist(path)?;
-        
+        temp.write_all(toml_string.as_bytes())
+            .and_then(|()| temp.flush())
+            .map_err(|source| ConfigError::Write {
+                path: path_ref.to_path_buf(),
+                source,
+            })?;
+
+        temp.persist(path_ref).map_err(|err| ConfigError::Write {
+            path: path_ref.to_path_buf(),
+            source: err.error,
+        })?;
+
         Ok(())
+    }
+
+    pub fn validate(&self, require_telegram: bool) -> ValidationReport {
+        let mut report = ValidationReport::default();
+
+        // 1. Refuse plaintext secrets in TOML file.
+        for field in &self.plaintext_secrets_in_file {
+            report.errors.push(format!(
+                "Plaintext secret found in config file at `{field}`. Remove it from TOML and supply it via environment variable or chmod 600 .env file."
+            ));
+        }
+
+        // 2. Threshold bounds.
+        for (label, value) in [
+            ("thresholds.cpu_pct", self.thresholds.cpu_pct),
+            ("thresholds.ram_pct", self.thresholds.ram_pct),
+            ("thresholds.disk_pct", self.thresholds.disk_pct),
+        ] {
+            if !value.is_finite() || value <= 0.0 || value > 100.0 {
+                report.errors.push(format!(
+                    "{label} must be finite and in (0, 100], got {value}"
+                ));
+            }
+        }
+        if self.thresholds.alert_cooldown_secs > 86_400 {
+            report.warnings.push(format!(
+                "thresholds.alert_cooldown_secs ({}) exceeds 24 hours",
+                self.thresholds.alert_cooldown_secs
+            ));
+        }
+
+        // 3. Watcher intervals and unit names.
+        if self.watchers.syshealth_interval_secs == 0 {
+            report
+                .errors
+                .push("watchers.syshealth_interval_secs must be > 0".to_string());
+        }
+        if self.watchers.service_interval_secs == 0 {
+            report
+                .errors
+                .push("watchers.service_interval_secs must be > 0".to_string());
+        }
+        for unit in &self.watchers.systemd_units {
+            if !is_valid_unit_name(unit) {
+                report.errors.push(format!(
+                    "watchers.systemd_units contains invalid unit name `{unit}`"
+                ));
+            }
+        }
+        if let Some(url) = &self.watchers.heartbeat_url {
+            if let Err(reason) = validate_http_url(url) {
+                report
+                    .errors
+                    .push(format!("watchers.heartbeat_url is invalid: {reason}"));
+            }
+            if self.watchers.heartbeat_interval_secs == 0 {
+                report
+                    .errors
+                    .push("watchers.heartbeat_interval_secs must be > 0".to_string());
+            }
+        }
+
+        // 4. Healer policy and allowlist.
+        for unit in &self.healer.allowed_heal_units {
+            if !is_valid_unit_name(unit) {
+                report.errors.push(format!(
+                    "healer.allowed_heal_units contains invalid unit name `{unit}`"
+                ));
+            }
+        }
+        if self.healer.max_restarts == 0 {
+            report
+                .errors
+                .push("healer.max_restarts must be > 0".to_string());
+        }
+        if self.healer.window_secs == 0 {
+            report
+                .errors
+                .push("healer.window_secs must be > 0".to_string());
+        }
+        if self.healer.base_backoff_secs == 0 {
+            report
+                .errors
+                .push("healer.base_backoff_secs must be > 0".to_string());
+        }
+        if self.healer.max_backoff_secs < self.healer.base_backoff_secs {
+            report
+                .errors
+                .push("healer.max_backoff_secs must be >= healer.base_backoff_secs".to_string());
+        }
+        if self.healer.command_timeout_secs == 0 {
+            report
+                .errors
+                .push("healer.command_timeout_secs must be > 0".to_string());
+        }
+        if self.healer.auto_heal && self.healer.allowed_heal_units.is_empty() {
+            report.warnings.push(
+                "healer.auto_heal is enabled, but healer.allowed_heal_units is empty (no unit will be restarted until explicitly allowlisted)".to_string(),
+            );
+        }
+
+        // 5. HTTP probes.
+        for probe in &self.http_probes {
+            if probe.name.trim().is_empty() {
+                report
+                    .errors
+                    .push("http_probes entry must have a non-empty name".to_string());
+            }
+            if let Err(reason) = validate_http_url(&probe.url) {
+                report.errors.push(format!(
+                    "http_probes[{}] url `{}` is invalid: {reason}",
+                    probe.name, probe.url
+                ));
+            }
+            if !(100..=599).contains(&probe.expected_status) {
+                report.errors.push(format!(
+                    "http_probes[{}] expected_status ({}) must be in 100..=599",
+                    probe.name, probe.expected_status
+                ));
+            }
+            if probe.timeout_secs == 0 {
+                report.errors.push(format!(
+                    "http_probes[{}] timeout_secs must be > 0",
+                    probe.name
+                ));
+            }
+        }
+
+        // 6. Telegram allowlist & credentials.
+        if self.telegram.allowed_chat_ids.contains(&0) {
+            report
+                .errors
+                .push("telegram.allowed_chat_ids must not contain 0".to_string());
+        }
+        if self.telegram.chat_id == Some(0) {
+            report.errors.push(
+                "telegram.chat_id must not be 0 (remove it or set a valid Telegram chat ID)"
+                    .to_string(),
+            );
+        }
+
+        let has_token = !self.telegram.bot_token.trim().is_empty();
+        let has_pin = !self.telegram.master_pin.trim().is_empty();
+        let has_chats = !self.telegram.effective_chat_ids().is_empty();
+        report.has_telegram_credentials = has_token && has_pin && has_chats;
+
+        if has_pin && self.telegram.master_pin.len() < 6 {
+            report.warnings.push(
+                "MASTER_PIN is shorter than 6 characters; use a stronger PIN in production"
+                    .to_string(),
+            );
+        }
+
+        if require_telegram {
+            if !has_token {
+                report
+                    .errors
+                    .push("TELEGRAM_BOT_TOKEN is required to run the Telegram daemon".to_string());
+            }
+            if !has_pin {
+                report.errors.push(
+                    "MASTER_PIN is required to authorize /mode and /heal commands".to_string(),
+                );
+            }
+            if !has_chats {
+                report.errors.push(
+                    "At least one authorized chat ID must be configured in telegram.allowed_chat_ids or TELEGRAM_ALLOWED_CHAT_IDS"
+                        .to_string(),
+                );
+            }
+        } else if !report.has_telegram_credentials {
+            report.warnings.push(
+                "Telegram credentials/allowlist not fully configured (ok for local CLI commands; required for `autobuddy run`)"
+                    .to_string(),
+            );
+        }
+
+        report
+    }
+}
+
+pub fn validate_http_url(raw: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(raw).map_err(|e| e.to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "unsupported scheme `{other}` (expected http or https)"
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL must include a host".to_string());
+    }
+    Ok(())
+}
+
+/// Writes an env template file with restrictive permissions (`0600` on Unix).
+pub fn write_restricted_file<P: AsRef<Path>>(path: P, contents: &str) -> std::io::Result<()> {
+    let path_ref = path.as_ref();
+    if let Some(parent) = path_ref.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path_ref)?;
+        fs::set_permissions(path_ref, fs::Permissions::from_mode(0o600))?;
+        file.write_all(contents.as_bytes())?;
+        file.flush()?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path_ref)?;
+        file.write_all(contents.as_bytes())?;
+        file.flush()?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn loads_legacy_config_without_auto_heal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("autobuddy.toml");
+        let legacy = r#"
+buddy_mode = "normal"
+
+[telegram]
+chat_id = 424242
+
+[thresholds]
+cpu_pct = 85.0
+ram_pct = 90.0
+disk_pct = 80.0
+alert_cooldown_secs = 300
+
+[watchers]
+syshealth = true
+process = true
+terminal = true
+build = true
+sentinel = true
+critical_processes = ["nginx"]
+
+[rules]
+dangerous_commands = ["rm -rf"]
+block_on_match = true
+"#;
+        fs::write(&path, legacy).expect("write legacy config");
+
+        let cfg = Config::load_with_env(&path, |_| None).expect("legacy config must parse cleanly");
+        assert!(!cfg.healer.auto_heal);
+        assert_eq!(cfg.telegram.effective_chat_ids(), vec![424242]);
+        assert!(cfg.watchers.service);
+    }
+
+    #[test]
+    fn save_never_writes_env_secrets_to_toml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("autobuddy.toml");
+        fs::write(&path, "buddy_mode = \"normal\"\n").expect("write base config");
+
+        let mut env = HashMap::new();
+        env.insert("TELEGRAM_BOT_TOKEN", "123456:SUPER_SECRET_BOT_TOKEN");
+        env.insert("MASTER_PIN", "ultra-secret-pin-9988");
+        env.insert("TELEGRAM_ALLOWED_CHAT_IDS", "11111, 22222");
+
+        let mut cfg = Config::load_with_env(&path, |k| env.get(k).map(|v| (*v).to_string()))
+            .expect("load config with env");
+        assert_eq!(cfg.telegram.bot_token, "123456:SUPER_SECRET_BOT_TOKEN");
+        assert_eq!(cfg.telegram.master_pin, "ultra-secret-pin-9988");
+        assert_eq!(cfg.telegram.effective_chat_ids(), vec![11111, 22222]);
+
+        cfg.buddy_mode = BuddyMode::Silent;
+        cfg.save(&path).expect("save updated mode");
+
+        let saved = fs::read_to_string(&path).expect("read saved config");
+        assert!(!saved.contains("SUPER_SECRET_BOT_TOKEN"));
+        assert!(!saved.contains("ultra-secret-pin-9988"));
+        assert!(!saved.contains("bot_token"));
+        assert!(!saved.contains("master_pin"));
+        assert!(saved.contains("buddy_mode = \"silent\""));
+    }
+
+    #[test]
+    fn validate_rejects_plaintext_secrets_in_toml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("leaky.toml");
+        let leaky = r#"
+[telegram]
+bot_token = "hardcoded-token"
+master_pin = "123456"
+allowed_chat_ids = [12345]
+"#;
+        fs::write(&path, leaky).expect("write leaky config");
+
+        let cfg = Config::load_with_env(&path, |_| None).expect("parse leaky config");
+        let report = cfg.validate(false);
+        assert!(!report.is_valid());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("telegram.bot_token"))
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("telegram.master_pin"))
+        );
+    }
+
+    #[test]
+    fn validate_rejects_invalid_unit_and_zero_chat_id() {
+        let mut cfg = Config::default();
+        cfg.telegram.allowed_chat_ids = vec![0];
+        cfg.healer.allowed_heal_units = vec!["--force".to_string(), "nginx;rm -rf /".to_string()];
+
+        let report = cfg.validate(true);
+        assert!(!report.is_valid());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("must not contain 0"))
+        );
+        assert!(report.errors.iter().any(|e| e.contains("--force")));
+        assert!(report.errors.iter().any(|e| e.contains("nginx;rm -rf /")));
     }
 }

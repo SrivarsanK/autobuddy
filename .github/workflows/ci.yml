@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format and Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run test suite
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: CLI smoke tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./target/release/autobuddy --help
+          ./target/release/autobuddy validate --config autobuddy.toml
+          ./target/release/autobuddy status --config autobuddy.toml
+          ./target/release/autobuddy run --dry-run --config autobuddy.toml
+          ./target/release/autobuddy watch -- sh -c 'echo smoke-ok'
+      - name: CLI smoke tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\autobuddy.exe --help
+          .\target\release\autobuddy.exe validate --config autobuddy.toml
+          .\target\release\autobuddy.exe status --config autobuddy.toml
+          .\target\release\autobuddy.exe run --dry-run --config autobuddy.toml
+          .\target\release\autobuddy.exe watch -- cmd /C "echo smoke-ok"
+
+  docker:
+    name: Docker Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: autobuddy:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test container binary
+        run: docker run --rm autobuddy:ci-test validate --config /etc/autobuddy/autobuddy.toml

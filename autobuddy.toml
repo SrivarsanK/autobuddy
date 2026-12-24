@@ -1,7 +1,13 @@
+# autobuddy v1.0 configuration
+# Keep secrets (TELEGRAM_BOT_TOKEN, MASTER_PIN) in .env or /etc/autobuddy/autobuddy.env (chmod 600),
+# never in this file.
+
 buddy_mode = "normal"
 
 [telegram]
-chat_id = 1251627893
+# Explicit allowlist of Telegram numeric chat IDs authorized to interact with this bot.
+# Leave empty here if providing TELEGRAM_ALLOWED_CHAT_IDS via environment variable.
+allowed_chat_ids = []
 
 [thresholds]
 cpu_pct = 85.0
@@ -11,12 +17,40 @@ alert_cooldown_secs = 300
 
 [watchers]
 syshealth = true
-process = true
-terminal = true
-build = true
-sentinel = true
+syshealth_interval_secs = 30
+# Empty disk_mounts checks all mounted local filesystems; specify e.g. ["/"] on Linux.
+disk_mounts = []
+service = true
+service_interval_secs = 10
 critical_processes = []
+systemd_units = []
+auth_log = false
+auth_log_path = "/var/log/auth.log"
+# Optional dead-man's-switch URL (e.g. Healthchecks.io) pinged periodically when daemon is healthy.
+# heartbeat_url = "https://hc-ping.com/your-uuid"
+heartbeat_interval_secs = 60
+
+[healer]
+# Safe default: alert first and require explicit /heal <pin> <unit> approval over Telegram.
+auto_heal = false
+# Explicit allowlist of systemd units permitted for auto-heal or /heal. Empty = deny all.
+allowed_heal_units = []
+max_restarts = 3
+window_secs = 900
+base_backoff_secs = 30
+max_backoff_secs = 300
+command_timeout_secs = 15
+verify_delay_secs = 5
+# Optional path to persist cooldown & circuit-breaker state across daemon restarts.
+# state_path = "/var/lib/autobuddy/healer-state.toml"
 
 [rules]
 dangerous_commands = ["rm -rf", "dd if=", "mkfs", ":(){:|:&};:"]
 block_on_match = true
+
+# Optional HTTP health endpoints to probe:
+# [[http_probes]]
+# name = "api-health"
+# url = "http://127.0.0.1:8080/healthz"
+# expected_status = 200
+# timeout_secs = 5
