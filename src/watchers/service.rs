@@ -15,6 +15,14 @@ pub enum ProbeStatus {
     Unhealthy { reason: String },
 }
 
+/// Builds an HTTP probe client that never follows redirects so probes test the exact configured endpoint.
+pub fn build_probe_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("autobuddy/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
 /// Checks a single HTTP health probe endpoint using async reqwest with strict timeout.
 pub async fn check_http_probe(client: &reqwest::Client, probe: &HttpProbeConfig) -> ProbeStatus {
     let timeout = Duration::from_secs(probe.timeout_secs.max(1));
@@ -68,9 +76,7 @@ impl<E: ServiceExecutor + 'static> Watcher for ServiceWatcher<E> {
     fn run<'a>(&'a self, tx: mpsc::Sender<Event>) -> WatcherFuture<'a> {
         Box::pin(async move {
             let mut collector = TelemetryCollector::new()?;
-            let http_client = reqwest::Client::builder()
-                .user_agent(concat!("autobuddy/", env!("CARGO_PKG_VERSION")))
-                .build()?;
+            let http_client = build_probe_client()?;
 
             let mut down_processes: HashSet<String> = HashSet::new();
             let mut down_units: HashSet<String> = HashSet::new();
@@ -217,7 +223,11 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
 
         let server = tokio::spawn(async move {
-            for response_line in ["HTTP/1.1 200 OK", "HTTP/1.1 503 Service Unavailable"] {
+            for response_line in [
+                "HTTP/1.1 200 OK",
+                "HTTP/1.1 503 Service Unavailable",
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/login",
+            ] {
                 let (mut stream, _) = listener.accept().await.expect("accept");
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
@@ -226,7 +236,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::new();
+        let client = build_probe_client().expect("probe client");
         let probe = HttpProbeConfig {
             name: "local-health".to_string(),
             url: format!("http://{addr}/healthz"),
@@ -241,6 +251,10 @@ mod tests {
         assert!(matches!(
             check_http_probe(&client, &probe).await,
             ProbeStatus::Unhealthy { reason } if reason.contains("503")
+        ));
+        assert!(matches!(
+            check_http_probe(&client, &probe).await,
+            ProbeStatus::Unhealthy { reason } if reason.contains("302")
         ));
 
         server.await.expect("server join");

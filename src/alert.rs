@@ -3,10 +3,15 @@ use crate::event::{AuthOutcome, Event, Severity};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+struct CooldownEntry {
+    emitted_at: Instant,
+    severity: Severity,
+}
+
 pub struct AlertEngine {
     thresholds: Thresholds,
     mode: BuddyMode,
-    cooldowns: HashMap<String, Instant>,
+    cooldowns: HashMap<String, CooldownEntry>,
     cooldown_duration: Duration,
 }
 
@@ -81,15 +86,16 @@ impl AlertEngine {
                 ("syshealth".to_string(), msgs.join(", "), sev, false)
             }
             Event::ServiceDown { name, kind, reason } => (
-                format!("service_down:{name}"),
+                format!("service_down:{kind:?}:{name}"),
                 format!("Service down ({kind}): {name} ({reason})"),
                 Severity::Critical,
                 false,
             ),
             Event::ServiceRecovered { name, kind } => {
-                self.cooldowns.remove(&format!("service_down:{name}"));
+                self.cooldowns
+                    .remove(&format!("service_down:{kind:?}:{name}"));
                 (
-                    format!("service_up:{name}"),
+                    format!("service_up:{kind:?}:{name}"),
                     format!("Service recovered ({kind}): {name} is healthy again."),
                     Severity::Info,
                     true,
@@ -182,12 +188,19 @@ impl AlertEngine {
 
         if !bypass_cooldown
             && let Some(last) = self.cooldowns.get(&key)
-            && now.saturating_duration_since(*last) < self.cooldown_duration
+            && now.saturating_duration_since(last.emitted_at) < self.cooldown_duration
+            && severity <= last.severity
         {
             return None;
         }
 
-        self.cooldowns.insert(key, now);
+        self.cooldowns.insert(
+            key,
+            CooldownEntry {
+                emitted_at: now,
+                severity,
+            },
+        );
         Some((message, severity))
     }
 }
@@ -269,14 +282,14 @@ mod tests {
         assert_eq!(sev, Severity::Warning);
         assert!(msg.contains("Disk high on /var: 84.5%"));
 
-        // Cooldown suppresses duplicate alert within window.
+        // Cooldown suppresses duplicate alert at the same severity within window.
         assert!(
             engine
                 .process_at(&disk_warn, t0 + Duration::from_secs(10))
                 .is_none()
         );
 
-        // After cooldown expires, >= 95% disk escalates to Critical.
+        // Escalation to Critical (>= 95% disk) MUST fire immediately during active Warning cooldown.
         let disk_crit = Event::SysHealth {
             cpu_pct: 12.0,
             ram_pct: 30.0,
@@ -284,9 +297,47 @@ mod tests {
             disk_mount: Some("/".to_string()),
         };
         let (_, sev_crit) = engine
-            .process_at(&disk_crit, t0 + Duration::from_secs(301))
-            .expect("critical disk alert expected");
+            .process_at(&disk_crit, t0 + Duration::from_secs(30))
+            .expect("critical disk escalation must bypass active warning cooldown");
         assert_eq!(sev_crit, Severity::Critical);
+
+        // Duplicate Critical inside the new cooldown window is still suppressed.
+        assert!(
+            engine
+                .process_at(&disk_crit, t0 + Duration::from_secs(45))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn service_down_alerts_separate_process_and_systemd_for_same_name() {
+        let mut engine = AlertEngine::new(mock_thresholds(85.0, 90.0, 80.0), BuddyMode::Normal);
+        let t0 = Instant::now();
+
+        let proc_down = Event::ServiceDown {
+            name: "nginx".to_string(),
+            kind: crate::event::ServiceKind::Process,
+            reason: "process not found".to_string(),
+        };
+        let unit_down = Event::ServiceDown {
+            name: "nginx".to_string(),
+            kind: crate::event::ServiceKind::SystemdUnit,
+            reason: "systemd unit inactive".to_string(),
+        };
+
+        assert!(engine.process_at(&proc_down, t0).is_some());
+        // Same service name monitored as a systemd unit must NOT be suppressed by process cooldown.
+        assert!(
+            engine
+                .process_at(&unit_down, t0 + Duration::from_secs(5))
+                .is_some()
+        );
+        // Duplicate unit down is still suppressed.
+        assert!(
+            engine
+                .process_at(&unit_down, t0 + Duration::from_secs(10))
+                .is_none()
+        );
     }
 
     #[test]

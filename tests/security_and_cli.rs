@@ -99,6 +99,10 @@ fn security_regression_secrets_never_persist_on_mode_save() {
     assert!(!disk_text.contains("987654-secret-pin"));
     assert!(!disk_text.contains("bot_token"));
     assert!(!disk_text.contains("master_pin"));
+    assert!(
+        !disk_text.contains("55512345"),
+        "env-only chat_id grant must not be persisted into TOML"
+    );
     assert!(disk_text.contains("buddy_mode = \"chatty\""));
 }
 

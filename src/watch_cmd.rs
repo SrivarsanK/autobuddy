@@ -1,15 +1,18 @@
 use crate::alert::oracle_diagnose;
 use crate::config::Rules;
 use std::collections::VecDeque;
+use std::io::Write;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 const MAX_TAIL_LINES: usize = 30;
-const MAX_LINE_CHARS: usize = 512;
+const MAX_LINE_BYTES: usize = 512;
+const STREAM_CHUNK_BYTES: usize = 4096;
+const TIMEOUT_DRAIN_DEADLINE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct WatchResult {
@@ -32,8 +35,9 @@ pub fn match_dangerous_rule<'a>(command_display: &str, rules: &'a Rules) -> Opti
         .map(String::as_str)
 }
 
-/// Executes a command directly (no shell interpolation), streams its stdout/stderr,
-/// captures a bounded tail buffer, and returns the exact exit code and diagnostics.
+/// Executes a command directly (no shell interpolation), streams raw bytes from stdout/stderr
+/// with bounded memory even on newline-free or non-UTF-8 output, terminates the full process
+/// tree on timeout, and returns the exact exit code and diagnostics.
 pub async fn run_watched_command(
     program: &str,
     args: &[String],
@@ -61,13 +65,20 @@ pub async fn run_watched_command(
     }
 
     let started = Instant::now();
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
 
+    // Put child into its own process group on Unix so timeout cleanup terminates all descendants.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
+
+    let mut child = cmd.spawn()?;
     let tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(
         MAX_TAIL_LINES,
     )));
@@ -75,22 +86,16 @@ pub async fn run_watched_command(
     let stdout_task = child.stdout.take().map(|stdout| {
         let tail_clone = Arc::clone(&tail);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                println!("{line}");
-                push_bounded_line(&tail_clone, line).await;
-            }
+            let mut out = std::io::stdout();
+            drain_stream(stdout, &mut out, tail_clone).await;
         })
     });
 
     let stderr_task = child.stderr.take().map(|stderr| {
         let tail_clone = Arc::clone(&tail);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("{line}");
-                push_bounded_line(&tail_clone, line).await;
-            }
+            let mut err = std::io::stderr();
+            drain_stream(stderr, &mut err, tail_clone).await;
         })
     });
 
@@ -101,8 +106,7 @@ pub async fn run_watched_command(
                 (status.code().unwrap_or(1), false)
             }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                terminate_process_tree(&mut child).await;
                 (124, true)
             }
         },
@@ -112,12 +116,8 @@ pub async fn run_watched_command(
         }
     };
 
-    if let Some(handle) = stdout_task {
-        let _ = handle.await;
-    }
-    if let Some(handle) = stderr_task {
-        let _ = handle.await;
-    }
+    join_stream_task(stdout_task, timed_out).await;
+    join_stream_task(stderr_task, timed_out).await;
 
     let duration_secs = started.elapsed().as_secs();
     let log_tail = {
@@ -141,18 +141,113 @@ pub async fn run_watched_command(
     })
 }
 
-async fn push_bounded_line(tail: &Arc<Mutex<VecDeque<String>>>, line: String) {
-    let trimmed = if line.chars().count() > MAX_LINE_CHARS {
-        let truncated: String = line.chars().take(MAX_LINE_CHARS).collect();
-        format!("{truncated}...")
-    } else {
-        line
+async fn terminate_process_tree(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            let pgid_arg = format!("-{pid}");
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                Command::new("kill")
+                    .args(["-KILL", "--", &pgid_arg])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+
+        #[cfg(windows)]
+        {
+            let pid_str = pid.to_string();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                Command::new("taskkill")
+                    .args(["/PID", &pid_str, "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+    }
+
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(TIMEOUT_DRAIN_DEADLINE, child.wait()).await;
+}
+
+async fn join_stream_task(handle: Option<tokio::task::JoinHandle<()>>, timed_out: bool) {
+    let Some(mut handle) = handle else {
+        return;
     };
+    if timed_out {
+        if tokio::time::timeout(TIMEOUT_DRAIN_DEADLINE, &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
+    } else {
+        let _ = handle.await;
+    }
+}
+
+async fn drain_stream<R: AsyncRead + Unpin, W: Write>(
+    mut reader: R,
+    sink: &mut W,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    let mut chunk = [0u8; STREAM_CHUNK_BYTES];
+    let mut line_buf: Vec<u8> = Vec::with_capacity(MAX_LINE_BYTES);
+    let mut line_truncated = false;
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let data = &chunk[..n];
+                // Preserve exact raw bytes (including non-UTF-8) when forwarding to host stream.
+                let _ = sink.write_all(data);
+                let _ = sink.flush();
+
+                for &byte in data {
+                    if byte == b'\n' {
+                        flush_diagnostic_line(&tail, &mut line_buf, &mut line_truncated).await;
+                    } else if byte != b'\r' {
+                        if line_buf.len() < MAX_LINE_BYTES {
+                            line_buf.push(byte);
+                        } else {
+                            line_truncated = true;
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if !line_buf.is_empty() || line_truncated {
+        flush_diagnostic_line(&tail, &mut line_buf, &mut line_truncated).await;
+    }
+}
+
+async fn flush_diagnostic_line(
+    tail: &Arc<Mutex<VecDeque<String>>>,
+    line_buf: &mut Vec<u8>,
+    truncated: &mut bool,
+) {
+    let mut text = String::from_utf8_lossy(line_buf).into_owned();
+    if *truncated {
+        text.push_str("...");
+    }
+    line_buf.clear();
+    *truncated = false;
+
     let mut guard = tail.lock().await;
     if guard.len() >= MAX_TAIL_LINES {
         guard.pop_front();
     }
-    guard.push_back(trimmed);
+    guard.push_back(text);
 }
 
 #[cfg(test)]
@@ -216,5 +311,50 @@ mod tests {
                 .expect("failing command");
         assert_eq!(fail_res.exit_code, 7);
         assert!(fail_res.hint.is_some());
+    }
+
+    #[tokio::test]
+    async fn drain_stream_handles_non_utf8_and_caps_newline_free_output() {
+        let mut payload = vec![0xFF, 0xFE, b'o', b'k', b'\n'];
+        payload.extend(std::iter::repeat_n(b'A', 10_000));
+
+        let tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_TAIL_LINES)));
+        let mut captured_raw = Vec::new();
+        drain_stream(payload.as_slice(), &mut captured_raw, Arc::clone(&tail)).await;
+
+        assert_eq!(
+            captured_raw, payload,
+            "raw non-UTF-8 bytes must pass through unchanged"
+        );
+        let lines: Vec<String> = tail.lock().await.iter().cloned().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("ok"));
+        assert!(lines[1].ends_with("..."));
+        assert!(lines[1].len() <= MAX_LINE_BYTES + 3);
+    }
+
+    #[tokio::test]
+    async fn timeout_terminates_process_tree_and_returns_124_promptly() {
+        let rules = Rules::default();
+        let started = Instant::now();
+
+        #[cfg(unix)]
+        let (prog, args) = ("sh", vec!["-c".to_string(), "sleep 30 & wait".to_string()]);
+        #[cfg(windows)]
+        let (prog, args) = (
+            "cmd",
+            vec!["/C".to_string(), "ping -n 30 127.0.0.1 >NUL".to_string()],
+        );
+
+        let res = run_watched_command(prog, &args, &rules, Some(Duration::from_secs(1)))
+            .await
+            .expect("timed out watch");
+        assert!(res.timed_out);
+        assert_eq!(res.exit_code, 124);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "timeout cleanup took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

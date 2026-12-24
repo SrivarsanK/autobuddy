@@ -55,8 +55,10 @@ jobs:
       - name: Package tar.gz archive
         if: matrix.archive == 'tar.gz'
         run: |
-          mkdir -p dist
-          tar -C target/${{ matrix.target }}/release -czf "dist/autobuddy-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage/
+          cp autobuddy.service stage/
+          tar -C stage -czf "dist/autobuddy-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}" autobuddy.service
 
       - name: Package zip archive
         if: matrix.archive == 'zip'

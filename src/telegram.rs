@@ -10,29 +10,38 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
 #[allow(unreachable_code)]
-#[derive(BotCommands, Clone)]
-#[command(
-    rename_rule = "lowercase",
-    description = "Supported autobuddy commands:"
-)]
-pub enum Command {
-    #[command(description = "Display this help message.")]
-    Help,
-    #[command(description = "Check whether autobuddy is online.")]
-    Ping,
-    #[command(description = "Show live CPU, RAM, Disk, and uptime status.")]
-    Status,
+mod bot_commands {
+    use teloxide::utils::command::BotCommands;
+
+    #[derive(BotCommands, Clone)]
     #[command(
-        description = "Change alert verbosity: /mode <pin> <silent|normal|chatty>",
-        parse_with = "split"
+        rename_rule = "lowercase",
+        description = "Supported autobuddy commands:"
     )]
-    Mode { pin: String, name: String },
-    #[command(
-        description = "Manually restart an allowlisted unit: /heal <pin> <unit>",
-        parse_with = "split"
-    )]
-    Heal { pin: String, name: String },
+    pub enum Command {
+        #[command(description = "Display this help message.")]
+        Help,
+        #[command(description = "Check whether autobuddy is online.")]
+        Ping,
+        #[command(description = "Show live CPU, RAM, Disk, and uptime status.")]
+        Status,
+        #[command(
+            description = "Change alert verbosity: /mode <pin> <silent|normal|chatty>",
+            parse_with = "split"
+        )]
+        Mode { pin: String, name: String },
+        #[command(
+            description = "Manually restart an allowlisted unit: /heal <pin> <unit>",
+            parse_with = "split"
+        )]
+        Heal { pin: String, name: String },
+    }
 }
+
+pub use bot_commands::Command;
+
+/// Maximum text length permitted by Telegram Bot API sendMessage (4096 UTF-16 code units).
+pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
 
 #[derive(Clone)]
 pub struct TelegramBot {
@@ -63,7 +72,7 @@ impl TelegramBot {
             Severity::Info => "[INFO] ",
         };
 
-        let full_msg = format!("{prefix}{message}");
+        let full_msg = format_bounded_alert(prefix, message, TELEGRAM_MAX_MESSAGE_CHARS);
         self.bot.send_message(self.chat_id, full_msg).await?;
         Ok(())
     }
@@ -200,6 +209,31 @@ pub fn format_heal_ack_markdown(unit_name: &str) -> String {
     format!("Heal authorization received for *{escaped}*\\.")
 }
 
+pub fn format_bounded_alert(prefix: &str, message: &str, max_utf16_units: usize) -> String {
+    const SUFFIX: &str = "\n...[truncated]";
+    let combined = format!("{prefix}{message}");
+    if combined.encode_utf16().count() <= max_utf16_units {
+        return combined;
+    }
+
+    let suffix_units = SUFFIX.encode_utf16().count();
+    let budget = max_utf16_units.saturating_sub(suffix_units);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in combined.chars() {
+        let len = ch.len_utf16();
+        if used + len > budget {
+            break;
+        }
+        out.push(ch);
+        used += len;
+    }
+    if max_utf16_units >= suffix_units {
+        out.push_str(SUFFIX);
+    }
+    out
+}
+
 pub fn format_pin_rejection(verdict: &PinVerdict) -> String {
     match verdict {
         PinVerdict::Invalid { remaining_attempts } => {
@@ -246,5 +280,14 @@ mod tests {
         let status = format_status_markdown(&snap);
         assert!(status.contains(r"23\.4%"));
         assert!(status.contains(r"/var/lib\_data"));
+    }
+
+    #[test]
+    fn bounded_alert_enforces_telegram_4096_limit() {
+        let huge = "x".repeat(10_000);
+        let bounded = format_bounded_alert("[CRITICAL] ", &huge, TELEGRAM_MAX_MESSAGE_CHARS);
+        assert!(bounded.encode_utf16().count() <= TELEGRAM_MAX_MESSAGE_CHARS);
+        assert!(bounded.starts_with("[CRITICAL] "));
+        assert!(bounded.ends_with("...[truncated]"));
     }
 }

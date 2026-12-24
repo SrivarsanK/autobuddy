@@ -9,6 +9,14 @@ ENV_FILE="${CONFIG_DIR}/autobuddy.env"
 SERVICE_FILE="/etc/systemd/system/autobuddy.service"
 FROM_SOURCE=false
 VERSION="latest"
+TMP_DIR=""
+
+cleanup() {
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
 
 for arg in "$@"; do
   case "$arg" in
@@ -28,15 +36,25 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 1
 fi
 
-install_binary() {
+TMP_DIR="$(mktemp -d)"
+STAGED_BIN="${TMP_DIR}/autobuddy"
+STAGED_SERVICE="${TMP_DIR}/autobuddy.service"
+
+stage_release() {
   if [[ "$FROM_SOURCE" == "true" ]]; then
     echo "Building autobuddy from source..."
     cargo build --release --locked
-    sudo install -m 0755 target/release/autobuddy "$INSTALL_BIN"
+    cp target/release/autobuddy "$STAGED_BIN"
+    if [[ ! -f "autobuddy.service" ]]; then
+      echo "Error: autobuddy.service not found in current checkout." >&2
+      exit 1
+    fi
+    cp autobuddy.service "$STAGED_SERVICE"
+    chmod 0755 "$STAGED_BIN"
     return
   fi
 
-  local arch target asset base_url tmp_dir
+  local arch target asset base_url
   arch="$(uname -m)"
   case "$arch" in
     x86_64|amd64) target="x86_64-unknown-linux-musl" ;;
@@ -54,22 +72,44 @@ install_binary() {
     base_url="https://github.com/${REPO}/releases/download/${VERSION}"
   fi
 
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
-
   echo "Downloading ${asset}..."
-  curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
-  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+  curl -fsSL "${base_url}/${asset}" -o "${TMP_DIR}/${asset}"
+  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
   echo "Verifying SHA-256 checksum..."
-  (cd "$tmp_dir" && grep " ${asset}\$" SHA256SUMS.txt | sha256sum -c -)
+  (cd "$TMP_DIR" && grep " ${asset}\$" SHA256SUMS.txt | sha256sum -c -)
 
-  tar -xzf "${tmp_dir}/${asset}" -C "$tmp_dir"
-  sudo install -m 0755 "${tmp_dir}/autobuddy" "$INSTALL_BIN"
+  tar -xzf "${TMP_DIR}/${asset}" -C "$TMP_DIR"
+  chmod 0755 "$STAGED_BIN"
+
+  if [[ ! -f "$STAGED_SERVICE" ]]; then
+    if [[ "$VERSION" == "latest" ]]; then
+      echo "Error: release archive ${asset} did not include autobuddy.service. Pass --version=<tag> or --from-source." >&2
+      exit 1
+    fi
+    curl -fsSL "https://raw.githubusercontent.com/${REPO}/${VERSION}/autobuddy.service" -o "$STAGED_SERVICE"
+  fi
 }
 
-echo "Installing autobuddy..."
-install_binary
+escape_env_double_quoted() {
+  local val="$1"
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  printf '"%s"' "$val"
+}
+
+echo "Staging autobuddy release..."
+stage_release
+
+# Preflight existing configuration BEFORE modifying the active binary or systemd unit.
+if [[ -f "$CONFIG_FILE" ]]; then
+  if grep -Eq '^[[:space:]]*(bot_token|master_pin)[[:space:]]*=' "$CONFIG_FILE"; then
+    echo "Error: legacy plaintext secrets detected in ${CONFIG_FILE}." >&2
+    echo "Move bot_token and master_pin into ${ENV_FILE} (mode 0600) and remove them from ${CONFIG_FILE} before upgrading." >&2
+    echo "Existing installation was NOT modified." >&2
+    exit 1
+  fi
+fi
 
 sudo mkdir -p "$CONFIG_DIR" /var/lib/autobuddy
 
@@ -127,30 +167,27 @@ if [[ ! -f "$ENV_FILE" ]]; then
   read -r -s -p "Enter Master PIN (min 6 chars): " MASTER_PIN
   echo
 
+  TOKEN_QUOTED="$(escape_env_double_quoted "$TELEGRAM_TOKEN")"
+  PIN_QUOTED="$(escape_env_double_quoted "$MASTER_PIN")"
+
   sudo install -m 0600 /dev/null "$ENV_FILE"
   sudo tee "$ENV_FILE" > /dev/null <<EOF
-TELEGRAM_BOT_TOKEN=${TELEGRAM_TOKEN}
-MASTER_PIN=${MASTER_PIN}
+TELEGRAM_BOT_TOKEN=${TOKEN_QUOTED}
+MASTER_PIN=${PIN_QUOTED}
 RUST_LOG=autobuddy=info
 EOF
   sudo chmod 0600 "$ENV_FILE"
   echo "Wrote restricted secrets file (mode 0600) to ${ENV_FILE}"
 fi
 
-if [[ -f "autobuddy.service" ]]; then
-  sudo install -m 0644 autobuddy.service "$SERVICE_FILE"
-else
-  curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/autobuddy.service" \
-    | sudo tee "$SERVICE_FILE" > /dev/null
-  sudo chmod 0644 "$SERVICE_FILE"
-fi
+echo "Validating staged binary and configuration (pure data env-file parse, no shell eval)..."
+sudo "$STAGED_BIN" validate --config "$CONFIG_FILE" --env-file "$ENV_FILE" --require-telegram
 
+echo "Installing validated binary and systemd unit..."
+sudo install -m 0755 "$STAGED_BIN" "$INSTALL_BIN"
+sudo install -m 0644 "$STAGED_SERVICE" "$SERVICE_FILE"
 sudo systemctl daemon-reload
 sudo systemctl enable autobuddy
-
-echo "Validating installation..."
-sudo sh -c 'set -a; . "$1"; set +a; exec "$2" validate --config "$3" --require-telegram' \
-  _ "$ENV_FILE" "$INSTALL_BIN" "$CONFIG_FILE"
 
 echo "Installation complete."
 echo "Start daemon: sudo systemctl start autobuddy"

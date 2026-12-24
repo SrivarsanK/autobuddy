@@ -2,16 +2,21 @@ use crate::alert::AlertEngine;
 use crate::auth::AuthGuard;
 use crate::config::{BuddyMode, Config, write_restricted_file};
 use crate::event::{Event, ServiceKind, Severity};
-use crate::healer::{HealAdmission, HealOutcome, Healer, default_state_path, execute_permit};
+use crate::healer::{
+    HealAdmission, HealOutcome, Healer, ServiceExecutor, default_state_path, execute_permit,
+};
 use crate::telegram::{Command as BotCommand, TelegramBot};
 use crate::telemetry::collect_one_shot_snapshot;
 use crate::watch_cmd::run_watched_command;
 use crate::watchers::Watcher;
 use crate::watchers::auth_log::AuthLogWatcher;
-use crate::watchers::service::{ProbeStatus, ServiceWatcher, check_http_probe, send_heartbeat};
+use crate::watchers::service::{
+    ProbeStatus, ServiceWatcher, build_probe_client, check_http_probe, send_heartbeat,
+};
 use crate::watchers::syshealth::SysHealthWatcher;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,6 +70,9 @@ pub enum SubCommand {
         /// Require TELEGRAM_BOT_TOKEN, MASTER_PIN, and allowed_chat_ids to be populated.
         #[arg(long)]
         require_telegram: bool,
+        /// Optional EnvironmentFile-compatible secrets file loaded as pure data (no shell eval).
+        #[arg(long)]
+        env_file: Option<PathBuf>,
     },
     /// Run full local diagnostics (config, disk telemetry, systemd, optional Telegram API check).
     Doctor {
@@ -102,9 +110,12 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
 
     match command {
         SubCommand::Init { env_file, force } => handle_init(&cli.config, &env_file, force),
-        SubCommand::Validate { require_telegram } => handle_validate(&cli.config, require_telegram),
+        SubCommand::Validate {
+            require_telegram,
+            env_file,
+        } => handle_validate(&cli.config, require_telegram, env_file.as_deref()),
         SubCommand::Doctor { check_telegram } => handle_doctor(&cli.config, check_telegram).await,
-        SubCommand::Status { strict } => handle_status(&cli.config, strict).await,
+        SubCommand::Status { strict } => handle_status(&cli.config, strict, true).await,
         SubCommand::Watch {
             notify,
             notify_on_success,
@@ -159,8 +170,12 @@ RUST_LOG=autobuddy=info
     Ok(0)
 }
 
-fn handle_validate(config_path: &Path, require_telegram: bool) -> anyhow::Result<i32> {
-    let config = Config::load(config_path)?;
+fn handle_validate(
+    config_path: &Path,
+    require_telegram: bool,
+    env_file: Option<&Path>,
+) -> anyhow::Result<i32> {
+    let config = Config::load_with_env_file(config_path, env_file)?;
     let report = config.validate(require_telegram);
 
     for warning in &report.warnings {
@@ -247,7 +262,11 @@ async fn handle_doctor(config_path: &Path, check_telegram: bool) -> anyhow::Resu
     Ok(if report.is_valid() { 0 } else { 1 })
 }
 
-async fn handle_status(config_path: &Path, strict: bool) -> anyhow::Result<i32> {
+async fn handle_status(
+    config_path: &Path,
+    strict: bool,
+    run_network_probes: bool,
+) -> anyhow::Result<i32> {
     let config = if config_path.exists() {
         Config::load(config_path)?
     } else {
@@ -300,19 +319,24 @@ async fn handle_status(config_path: &Path, strict: bool) -> anyhow::Result<i32> 
     }
 
     if !config.http_probes.is_empty() {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("autobuddy/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        for probe in &config.http_probes {
-            match check_http_probe(&client, probe).await {
-                ProbeStatus::Healthy { status } => {
-                    println!("  HTTP [{}]: OK ({status})", probe.name);
-                }
-                ProbeStatus::Unhealthy { reason } => {
-                    unhealthy = true;
-                    println!("  HTTP [{}]: FAIL ({reason})", probe.name);
+        if run_network_probes {
+            let client = build_probe_client()?;
+            for probe in &config.http_probes {
+                match check_http_probe(&client, probe).await {
+                    ProbeStatus::Healthy { status } => {
+                        println!("  HTTP [{}]: OK ({status})", probe.name);
+                    }
+                    ProbeStatus::Unhealthy { reason } => {
+                        unhealthy = true;
+                        println!("  HTTP [{}]: FAIL ({reason})", probe.name);
+                    }
                 }
             }
+        } else {
+            println!(
+                "  HTTP probes: skipped ({} configured; non-networked dry-run)",
+                config.http_probes.len()
+            );
         }
     }
 
@@ -355,10 +379,10 @@ async fn handle_watch(
     let should_notify = notify && (result.exit_code != 0 || notify_on_success);
     if should_notify {
         let report = config.validate(true);
-        if let (true, Some(chat_id)) = (
-            report.has_telegram_credentials,
-            config.telegram.primary_chat_id(),
-        ) {
+        if report.is_valid()
+            && report.has_telegram_credentials
+            && let Some(chat_id) = config.telegram.primary_chat_id()
+        {
             let bot = TelegramBot::new(&config.telegram.bot_token, chat_id);
             let mut alert_engine = AlertEngine::new(config.thresholds.clone(), BuddyMode::Chatty);
             let event = if let Some(rule) = &result.blocked_by_rule {
@@ -381,7 +405,9 @@ async fn handle_watch(
                 warn!(error = %err, "Failed to deliver Telegram notification for watch command");
             }
         } else {
-            warn!("--notify requested, but Telegram credentials/allowlist are incomplete");
+            for err in &report.errors {
+                warn!("--notify suppressed by config validation: {err}");
+            }
         }
     }
 
@@ -406,8 +432,8 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     }
 
     if dry_run {
-        info!(config = %config_path.display(), "Running single dry-run health pass");
-        return handle_status(config_path, false).await;
+        info!(config = %config_path.display(), "Running single non-networked dry-run health pass");
+        return handle_status(config_path, false, false).await;
     }
 
     let primary_chat_id = current_config
@@ -430,6 +456,7 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
         healer_cfg.state_path = Some(default_state_path(config_path));
     }
     let healer = Arc::new(Mutex::new(Healer::new(healer_cfg)));
+    let pending_auto_retries: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -562,21 +589,20 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                             }
                         };
 
-                        info!(mode = ?new_mode, "Switching buddy mode");
-                        alert_engine.set_mode(new_mode);
-                        current_config.buddy_mode = new_mode;
-
-                        match current_config.save(config_path) {
+                        info!(mode = ?new_mode, "Persisting and applying buddy mode");
+                        match Config::persist_buddy_mode(config_path, new_mode) {
                             Ok(()) => {
+                                alert_engine.set_mode(new_mode);
+                                current_config.buddy_mode = new_mode;
                                 let _ = bot.send_alert(
                                     &format!("Mode persisted: {new_mode:?}"),
                                     Severity::Info,
                                 ).await;
                             }
                             Err(err) => {
-                                error!(error = %err, "Failed to persist mode change");
+                                error!(error = %err, "Failed to persist mode change; keeping previous mode");
                                 let _ = bot.send_alert(
-                                    &format!("Failed to save config: {err}"),
+                                    &format!("Failed to persist mode change (previous mode kept): {err}"),
                                     Severity::Warning,
                                 ).await;
                             }
@@ -591,7 +617,13 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                         };
 
                         if should_auto_heal {
-                            spawn_heal_task(Arc::clone(&healer), bot.clone(), name.clone(), true);
+                            spawn_heal_task(
+                                Arc::clone(&healer),
+                                Arc::clone(&pending_auto_retries),
+                                bot.clone(),
+                                name.clone(),
+                                true,
+                            );
                         } else if let Some((msg, sev)) = alert_engine.process(&event) {
                             let guidance = if kind == ServiceKind::SystemdUnit {
                                 format!("{msg}\n\nUse `/heal <pin> {name}` if this unit is allowlisted.")
@@ -604,7 +636,13 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                         }
                     }
                     Event::HealRequest { name } => {
-                        spawn_heal_task(Arc::clone(&healer), bot.clone(), name, false);
+                        spawn_heal_task(
+                            Arc::clone(&healer),
+                            Arc::clone(&pending_auto_retries),
+                            bot.clone(),
+                            name,
+                            false,
+                        );
                     }
                     other => {
                         if let Some((msg, sev)) = alert_engine.process(&other)
@@ -627,20 +665,39 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-fn spawn_heal_task(healer: Arc<Mutex<Healer>>, bot: TelegramBot, unit: String, automatic: bool) {
+fn spawn_heal_task(
+    healer: Arc<Mutex<Healer>>,
+    pending_auto_retries: Arc<Mutex<HashSet<String>>>,
+    bot: TelegramBot,
+    unit: String,
+    automatic: bool,
+) {
     tokio::spawn(async move {
         let label = if automatic {
             "Auto-heal"
         } else {
             "Manual heal"
         };
-        let (admission, executor) = {
+        let (admission, executor, check_timeout) = {
             let mut guard = healer.lock().await;
-            (guard.admit_heal(&unit), guard.executor())
+            (
+                guard.admit_heal(&unit),
+                guard.executor(),
+                guard.command_timeout(),
+            )
         };
         let outcome = match admission {
             HealAdmission::Rejected(outcome) => outcome,
             HealAdmission::Granted(permit) => execute_permit(executor.as_ref(), permit).await,
+        };
+
+        let retry_delay_secs = if automatic {
+            match &outcome {
+                HealOutcome::CoolingDown { retry_after_secs } => Some((*retry_after_secs).max(1)),
+                _ => None,
+            }
+        } else {
+            None
         };
 
         let (msg, sev) = match outcome {
@@ -684,11 +741,48 @@ fn spawn_heal_task(healer: Arc<Mutex<Healer>>, bot: TelegramBot, unit: String, a
                 format!("{label} failed for `{unit}` (attempt #{attempt}): {detail}"),
                 Severity::Critical,
             ),
+            HealOutcome::StatePersistFailed { detail } => (
+                format!(
+                    "{label} aborted for `{unit}`: could not persist circuit-breaker state ({detail})."
+                ),
+                Severity::Critical,
+            ),
         };
 
         info!(unit = %unit, outcome = %msg, "Heal operation finished");
         if let Err(err) = bot.send_alert(&msg, sev).await {
             error!(error = %err, "Failed to report heal outcome to Telegram");
+        }
+
+        if let Some(delay_secs) = retry_delay_secs {
+            let should_schedule = {
+                let mut pending = pending_auto_retries.lock().await;
+                pending.insert(unit.clone())
+            };
+            if should_schedule {
+                let healer_retry = Arc::clone(&healer);
+                let pending_retry = Arc::clone(&pending_auto_retries);
+                let bot_retry = bot.clone();
+                let unit_retry = unit.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    {
+                        let mut pending = pending_retry.lock().await;
+                        pending.remove(&unit_retry);
+                    }
+                    if executor.is_unit_active(&unit_retry, check_timeout).await {
+                        info!(unit = %unit_retry, "Deferred auto-heal skipped: unit already recovered");
+                        return;
+                    }
+                    let still_allowed = {
+                        let guard = healer_retry.lock().await;
+                        guard.auto_heal_enabled() && guard.is_unit_allowed(&unit_retry)
+                    };
+                    if still_allowed {
+                        spawn_heal_task(healer_retry, pending_retry, bot_retry, unit_retry, true);
+                    }
+                });
+            }
         }
     });
 }

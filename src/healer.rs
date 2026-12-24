@@ -96,6 +96,9 @@ pub enum HealOutcome {
         attempt: u32,
         detail: String,
     },
+    StatePersistFailed {
+        detail: String,
+    },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -134,6 +137,7 @@ pub struct Healer<E: ServiceExecutor = SystemctlExecutor> {
     config: HealerConfig,
     allowed_units: HashSet<String>,
     state: PersistedHealerState,
+    state_load_error: Option<String>,
     executor: Arc<E>,
 }
 
@@ -151,22 +155,36 @@ impl<E: ServiceExecutor> Healer<E> {
             .filter(|u| is_valid_unit_name(u))
             .cloned()
             .collect();
-        let state = config
-            .state_path
-            .as_deref()
-            .and_then(load_state)
-            .unwrap_or_default();
+        let (state, state_load_error) = match config.state_path.as_deref() {
+            Some(path) => match load_state(path) {
+                Ok(loaded) => (loaded, None),
+                Err(err) => {
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %err,
+                        "Failed to load healer state file; failing closed to protect circuit breaker"
+                    );
+                    (PersistedHealerState::default(), Some(err))
+                }
+            },
+            None => (PersistedHealerState::default(), None),
+        };
 
         Self {
             config,
             allowed_units,
             state,
+            state_load_error,
             executor: Arc::new(executor),
         }
     }
 
     pub fn executor(&self) -> Arc<E> {
         Arc::clone(&self.executor)
+    }
+
+    pub fn command_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.command_timeout_secs)
     }
 
     pub fn is_unit_allowed(&self, unit: &str) -> bool {
@@ -190,8 +208,14 @@ impl<E: ServiceExecutor> Healer<E> {
         if !self.allowed_units.contains(unit) {
             return HealAdmission::Rejected(HealOutcome::DeniedNotAllowlisted);
         }
+        if let Some(ref detail) = self.state_load_error {
+            return HealAdmission::Rejected(HealOutcome::StatePersistFailed {
+                detail: detail.clone(),
+            });
+        }
 
         let window_start = now_unix.saturating_sub(self.config.window_secs);
+        let prev_history = self.state.units.get(unit).cloned();
         let history = self.state.units.entry(unit.to_string()).or_default();
         history.attempts_unix.retain(|&ts| ts >= window_start);
 
@@ -211,7 +235,9 @@ impl<E: ServiceExecutor> Healer<E> {
             history.circuit_open_until_unix = open_until;
             let retry_after_secs = open_until - now_unix;
             let attempts_in_window = history.attempts_unix.len() as u32;
-            self.persist_state();
+            if let Err(err) = self.persist_state() {
+                tracing::warn!(unit = %unit, error = %err, "Failed to persist open circuit breaker state");
+            }
             return HealAdmission::Rejected(HealOutcome::CircuitBreakerOpen {
                 attempts_in_window,
                 max_restarts: self.config.max_restarts,
@@ -235,7 +261,19 @@ impl<E: ServiceExecutor> Healer<E> {
             .saturating_mul(1u64 << shift)
             .min(self.config.max_backoff_secs);
         history.next_allowed_unix = now_unix.saturating_add(backoff);
-        self.persist_state();
+
+        if let Err(detail) = self.persist_state() {
+            // Roll back in-memory mutation so a failed write never leaks a phantom attempt.
+            match prev_history {
+                Some(prev) => {
+                    self.state.units.insert(unit.to_string(), prev);
+                }
+                None => {
+                    self.state.units.remove(unit);
+                }
+            }
+            return HealAdmission::Rejected(HealOutcome::StatePersistFailed { detail });
+        }
 
         HealAdmission::Granted(HealPermit {
             unit: unit.to_string(),
@@ -256,17 +294,18 @@ impl<E: ServiceExecutor> Healer<E> {
         }
     }
 
-    fn persist_state(&self) {
+    fn persist_state(&self) -> Result<(), String> {
         let Some(path) = &self.config.state_path else {
-            return;
+            return Ok(());
         };
-        if let Err(err) = save_state(path, &self.state) {
-            tracing::warn!(
+        save_state(path, &self.state).map_err(|err| {
+            tracing::error!(
                 path = %path.display(),
                 error = %err,
                 "Failed to persist healer cooldown state"
             );
-        }
+            err.to_string()
+        })
     }
 }
 
@@ -316,19 +355,16 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn load_state(path: &Path) -> Option<PersistedHealerState> {
-    let content = fs::read_to_string(path).ok()?;
-    match toml::from_str(&content) {
-        Ok(state) => Some(state),
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "Ignoring unreadable healer state file"
-            );
-            None
+fn load_state(path: &Path) -> Result<PersistedHealerState, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedHealerState::default());
         }
-    }
+        Err(err) => return Err(format!("unable to read {}: {err}", path.display())),
+    };
+    toml::from_str(&content)
+        .map_err(|err| format!("corrupt healer state {}: {err}", path.display()))
 }
 
 fn save_state(path: &Path, state: &PersistedHealerState) -> anyhow::Result<()> {
@@ -505,5 +541,37 @@ mod tests {
             HealOutcome::RestartedVerified { attempt: 1 }
         );
         assert_eq!(mock.restart_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn fails_closed_on_corrupt_state_and_rolls_back_failed_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Corrupt existing state file must fail closed rather than resetting circuit breaker.
+        let corrupt_path = dir.path().join("corrupt.toml");
+        fs::write(&corrupt_path, "not valid [[[ toml").expect("write corrupt");
+        let mock = MockExecutor::new(true, true);
+        let mut corrupt_healer =
+            Healer::with_executor(test_healer_config(Some(corrupt_path)), mock.clone());
+        assert!(matches!(
+            corrupt_healer.heal_at("nginx", 1000).await,
+            HealOutcome::StatePersistFailed { .. }
+        ));
+        assert_eq!(mock.restart_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Unwritable state path (pointing at an existing directory) rolls back attempt cleanly.
+        let unwritable_dir_path = dir.path().join("occupied-dir");
+        fs::create_dir(&unwritable_dir_path).expect("create dir");
+        let mut rollback_healer =
+            Healer::with_executor(test_healer_config(Some(unwritable_dir_path)), mock.clone());
+        assert!(matches!(
+            rollback_healer.heal_at("nginx", 1000).await,
+            HealOutcome::StatePersistFailed { .. }
+        ));
+        assert!(
+            !rollback_healer.state.units.contains_key("nginx"),
+            "failed state write must roll back in-memory attempt history"
+        );
+        assert_eq!(mock.restart_calls.load(Ordering::SeqCst), 0);
     }
 }

@@ -1,6 +1,6 @@
 use crate::healer::is_valid_unit_name;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -79,9 +79,12 @@ pub struct TelegramConfig {
     /// Loaded from TELEGRAM_BOT_TOKEN env var. Never serialized back to TOML.
     #[serde(default, skip_serializing)]
     pub bot_token: String,
-    /// Explicit allowlist of numeric Telegram chat IDs permitted to interact with this bot.
+    /// Explicit file-backed allowlist of numeric Telegram chat IDs permitted to interact with this bot.
     #[serde(default)]
     pub allowed_chat_ids: Vec<i64>,
+    /// Environment-only allowlist loaded from TELEGRAM_ALLOWED_CHAT_IDS. Never serialized to TOML.
+    #[serde(skip)]
+    pub env_allowed_chat_ids: Vec<i64>,
     /// Legacy single chat_id field accepted for backwards compatibility; merged into effective_chat_ids().
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<i64>,
@@ -91,10 +94,14 @@ pub struct TelegramConfig {
 }
 
 impl TelegramConfig {
-    /// Returns deduplicated, non-zero authorized chat IDs.
+    /// Returns deduplicated, non-zero authorized chat IDs from file and environment grants.
     pub fn effective_chat_ids(&self) -> Vec<i64> {
         let mut set = BTreeSet::new();
-        for &id in &self.allowed_chat_ids {
+        for &id in self
+            .allowed_chat_ids
+            .iter()
+            .chain(self.env_allowed_chat_ids.iter())
+        {
             if id != 0 {
                 set.insert(id);
             }
@@ -113,6 +120,12 @@ impl TelegramConfig {
             .iter()
             .copied()
             .find(|&id| id != 0)
+            .or_else(|| {
+                self.env_allowed_chat_ids
+                    .iter()
+                    .copied()
+                    .find(|&id| id != 0)
+            })
             .or_else(|| self.chat_id.filter(|&id| id != 0))
     }
 }
@@ -346,6 +359,24 @@ impl Config {
         Self::load_with_env(path, |key| std::env::var(key).ok())
     }
 
+    /// Loads config and overlays variables from an optional EnvironmentFile-compatible file
+    /// without invoking a shell or mutating process environment variables.
+    pub fn load_with_env_file<P: AsRef<Path>>(
+        path: P,
+        env_file: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let file_vars = match env_file {
+            Some(env_path) => parse_env_file(env_path)?,
+            None => HashMap::new(),
+        };
+        Self::load_with_env(path, |key| {
+            file_vars
+                .get(key)
+                .cloned()
+                .or_else(|| std::env::var(key).ok())
+        })
+    }
+
     pub fn load_with_env<P, F>(path: P, env_fn: F) -> Result<Self, ConfigError>
     where
         P: AsRef<Path>,
@@ -356,6 +387,20 @@ impl Config {
             path: path_ref.to_path_buf(),
             source,
         })?;
+
+        let raw_table: toml::Table =
+            toml::from_str(&content).map_err(|source| ConfigError::Parse {
+                path: path_ref.to_path_buf(),
+                source,
+            })?;
+        let has_healer_auto_heal = raw_table
+            .get("healer")
+            .and_then(|v| v.get("auto_heal"))
+            .is_some();
+        let has_watchers_service = raw_table
+            .get("watchers")
+            .and_then(|v| v.get("service"))
+            .is_some();
 
         let mut config: Config = toml::from_str(&content).map_err(|source| ConfigError::Parse {
             path: path_ref.to_path_buf(),
@@ -373,7 +418,7 @@ impl Config {
                 .push("telegram.master_pin".to_string());
         }
 
-        // Overlay secrets and chat allowlist from environment variables.
+        // Overlay secrets and environment-only chat allowlist without mutating file-backed grants.
         if let Some(token) = env_fn("TELEGRAM_BOT_TOKEN").filter(|s| !s.trim().is_empty()) {
             config.telegram.bot_token = token.trim().to_string();
         }
@@ -385,22 +430,34 @@ impl Config {
                 let trimmed = part.trim();
                 if let Ok(id) = trimmed.parse::<i64>()
                     && id != 0
-                    && !config.telegram.allowed_chat_ids.contains(&id)
+                    && !config.telegram.env_allowed_chat_ids.contains(&id)
                 {
-                    config.telegram.allowed_chat_ids.push(id);
+                    config.telegram.env_allowed_chat_ids.push(id);
                 }
             }
         }
 
-        // Honor legacy watchers.auto_heal if explicitly enabled in older configs.
-        if config.watchers.auto_heal == Some(true) {
-            config.healer.auto_heal = true;
+        // Honor legacy v0.1 watcher flags ONLY when their v1.0 replacements were omitted.
+        if !has_healer_auto_heal && let Some(legacy_auto_heal) = config.watchers.auto_heal {
+            config.healer.auto_heal = legacy_auto_heal;
         }
-        if config.watchers.process == Some(true) {
-            config.watchers.service = true;
+        if !has_watchers_service && let Some(legacy_process) = config.watchers.process {
+            config.watchers.service = legacy_process;
         }
 
         Ok(config)
+    }
+
+    /// Updates ONLY `buddy_mode` on disk by reloading the latest file-backed configuration
+    /// without env overlays, preserving operator edits to chat/unit allowlists.
+    pub fn persist_buddy_mode<P: AsRef<Path>>(
+        path: P,
+        new_mode: BuddyMode,
+    ) -> Result<(), ConfigError> {
+        let path_ref = path.as_ref();
+        let mut disk_cfg = Self::load_with_env(path_ref, |_| None)?;
+        disk_cfg.buddy_mode = new_mode;
+        disk_cfg.save(path_ref)
     }
 
     /// Saves configuration atomically. Secret fields (`bot_token`, `master_pin`) are marked
@@ -534,11 +591,17 @@ impl Config {
         }
 
         // 5. HTTP probes.
+        let mut seen_probe_names = HashSet::new();
         for probe in &self.http_probes {
-            if probe.name.trim().is_empty() {
+            let trimmed_name = probe.name.trim();
+            if trimmed_name.is_empty() {
                 report
                     .errors
                     .push("http_probes entry must have a non-empty name".to_string());
+            } else if !seen_probe_names.insert(trimmed_name.to_string()) {
+                report.errors.push(format!(
+                    "http_probes contains duplicate probe name `{trimmed_name}`"
+                ));
             }
             if let Err(reason) = validate_http_url(&probe.url) {
                 report.errors.push(format!(
@@ -627,6 +690,63 @@ pub fn validate_http_url(raw: &str) -> Result<(), String> {
         return Err("URL must include a host".to_string());
     }
     Ok(())
+}
+
+/// Parses a systemd `EnvironmentFile=` style key/value file as pure data (no shell execution
+/// and no `$VAR` expansion).
+pub fn parse_env_file(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
+    let content = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let mut vars = HashMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = decode_env_value(raw_val.trim());
+        vars.insert(key.to_string(), val);
+    }
+    Ok(vars)
+}
+
+fn decode_env_value(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return raw[1..raw.len() - 1].to_string();
+    }
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    raw.to_string()
 }
 
 /// Writes an env template file with restrictive permissions (`0600` on Unix).
@@ -732,7 +852,128 @@ block_on_match = true
         assert!(!saved.contains("ultra-secret-pin-9988"));
         assert!(!saved.contains("bot_token"));
         assert!(!saved.contains("master_pin"));
+        assert!(
+            !saved.contains("11111"),
+            "env-only chat grants must never persist to TOML"
+        );
+        assert!(
+            !saved.contains("22222"),
+            "env-only chat grants must never persist to TOML"
+        );
         assert!(saved.contains("buddy_mode = \"silent\""));
+    }
+
+    #[test]
+    fn persist_buddy_mode_preserves_operator_edits_and_never_writes_env_grants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("autobuddy.toml");
+        let initial = r#"
+buddy_mode = "normal"
+
+[telegram]
+allowed_chat_ids = [1001, 1002]
+
+[healer]
+allowed_heal_units = ["nginx", "postgresql"]
+"#;
+        fs::write(&path, initial).expect("write initial");
+
+        // Operator edits disk file while daemon is running (revoking 1002 and postgresql).
+        let updated_on_disk = r#"
+buddy_mode = "normal"
+
+[telegram]
+allowed_chat_ids = [1001]
+
+[healer]
+allowed_heal_units = ["nginx"]
+"#;
+        fs::write(&path, updated_on_disk).expect("simulate operator edit");
+
+        Config::persist_buddy_mode(&path, BuddyMode::Silent).expect("persist mode");
+        let reloaded = Config::load_with_env(&path, |_| None).expect("reload");
+        assert_eq!(reloaded.buddy_mode, BuddyMode::Silent);
+        assert_eq!(reloaded.telegram.allowed_chat_ids, vec![1001]);
+        assert_eq!(
+            reloaded.healer.allowed_heal_units,
+            vec!["nginx".to_string()]
+        );
+    }
+
+    #[test]
+    fn explicit_v1_flags_take_precedence_over_legacy_flags() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mixed.toml");
+        let mixed = r#"
+[watchers]
+service = false
+process = true
+auto_heal = true
+
+[healer]
+auto_heal = false
+"#;
+        fs::write(&path, mixed).expect("write mixed");
+
+        let cfg = Config::load_with_env(&path, |_| None).expect("load mixed");
+        assert!(
+            !cfg.healer.auto_heal,
+            "explicit healer.auto_heal = false must override legacy watchers.auto_heal = true"
+        );
+        assert!(
+            !cfg.watchers.service,
+            "explicit watchers.service = false must override legacy watchers.process = true"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_http_probe_names() {
+        let cfg = Config {
+            http_probes: vec![
+                HttpProbeConfig {
+                    name: "api".to_string(),
+                    url: "http://127.0.0.1:8080/a".to_string(),
+                    expected_status: 200,
+                    timeout_secs: 5,
+                },
+                HttpProbeConfig {
+                    name: "api".to_string(),
+                    url: "http://127.0.0.1:8080/b".to_string(),
+                    expected_status: 200,
+                    timeout_secs: 5,
+                },
+            ],
+            ..Config::default()
+        };
+        let report = cfg.validate(false);
+        assert!(!report.is_valid());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("duplicate probe name"))
+        );
+    }
+
+    #[test]
+    fn parse_env_file_handles_quotes_and_dollar_signs_as_pure_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_path = dir.path().join("autobuddy.env");
+        fs::write(
+            &env_path,
+            "\u{feff}TELEGRAM_BOT_TOKEN=\"123:tok$HOME\\\"val\"\n# comment\nMASTER_PIN=\"abc'def$123\"\n",
+        )
+        .expect("write env");
+
+        let parsed = parse_env_file(&env_path).expect("parse env");
+        assert_eq!(
+            parsed.get("TELEGRAM_BOT_TOKEN").map(String::as_str),
+            Some("123:tok$HOME\"val")
+        );
+        assert_eq!(
+            parsed.get("MASTER_PIN").map(String::as_str),
+            Some("abc'def$123")
+        );
     }
 
     #[test]
