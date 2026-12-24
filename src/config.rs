@@ -374,6 +374,41 @@ impl Config {
         Self::load_with_env(path, |key| std::env::var(key).ok())
     }
 
+    /// Loads config for `autobuddy watch` without mutating process environment variables.
+    /// When `load_outbound_secrets` is false, credentials are not overlaid at all.
+    /// When true (`--notify`), process env is checked first with an in-memory `.env` fallback.
+    pub fn load_for_watch<P: AsRef<Path>>(
+        path: P,
+        load_outbound_secrets: bool,
+    ) -> Result<Self, ConfigError> {
+        let path_ref = path.as_ref();
+        if !load_outbound_secrets {
+            return if path_ref.exists() {
+                Self::load_with_env(path_ref, |_| None)
+            } else {
+                Ok(Self::default())
+            };
+        }
+
+        let dotenv_path = Path::new(".env");
+        let dotenv_vars = if dotenv_path.exists() {
+            parse_env_file(dotenv_path).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let lookup = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .or_else(|| dotenv_vars.get(key).cloned())
+        };
+
+        if path_ref.exists() {
+            Self::load_with_env(path_ref, lookup)
+        } else {
+            Ok(Self::default_with_env_fn(lookup))
+        }
+    }
+
     /// Loads config and overlays variables from an optional EnvironmentFile-compatible file
     /// without invoking a shell or mutating process environment variables.
     /// When `env_file` is `Some`, ONLY that file's variables are consulted (no fallback to the

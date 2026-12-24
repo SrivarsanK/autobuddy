@@ -280,3 +280,59 @@ async fn watch_command_handles_exit_codes_and_http_probe_works() {
     );
     srv.await.expect("server join");
 }
+
+#[test]
+fn security_regression_watch_cli_scrubs_autobuddy_secrets_from_child_env() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Write a `.env` file with Autobuddy credentials AND an unrelated project env var.
+    std::fs::write(
+        dir.path().join(".env"),
+        "TELEGRAM_BOT_TOKEN=111111:DOTENV_SECRET_TOKEN\nMASTER_PIN=dotenv-master-pin\nUNRELATED_DOTENV_SECRET=should-not-leak\n",
+    )
+    .expect("write .env");
+
+    let bin = env!("CARGO_BIN_EXE_autobuddy");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.current_dir(dir.path())
+        .env("TELEGRAM_BOT_TOKEN", "222222:PARENT_ENV_TOKEN")
+        .env("MASTER_PIN", "parent-master-pin")
+        .env("TELEGRAM_ALLOWED_CHAT_IDS", "999888777")
+        .env("SAFE_CALLER_VAR", "caller-visible-ok")
+        .arg("watch")
+        .arg("--");
+
+    #[cfg(windows)]
+    cmd.args([
+        "cmd",
+        "/C",
+        "echo TOKEN=%TELEGRAM_BOT_TOKEN% PIN=%MASTER_PIN% IDS=%TELEGRAM_ALLOWED_CHAT_IDS% DOT=%UNRELATED_DOTENV_SECRET% SAFE=%SAFE_CALLER_VAR%",
+    ]);
+
+    #[cfg(not(windows))]
+    cmd.args([
+        "sh",
+        "-c",
+        "printf 'TOKEN=%s PIN=%s IDS=%s DOT=%s SAFE=%s\\n' \"${TELEGRAM_BOT_TOKEN:-}\" \"${MASTER_PIN:-}\" \"${TELEGRAM_ALLOWED_CHAT_IDS:-}\" \"${UNRELATED_DOTENV_SECRET:-}\" \"${SAFE_CALLER_VAR:-}\"",
+    ]);
+
+    let output = cmd.output().expect("execute autobuddy watch");
+    assert!(
+        output.status.success(),
+        "watch child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("SAFE=caller-visible-ok"),
+        "caller non-secret env must remain intact: {stdout}"
+    );
+    assert!(
+        !stdout.contains("DOTENV_SECRET_TOKEN")
+            && !stdout.contains("PARENT_ENV_TOKEN")
+            && !stdout.contains("dotenv-master-pin")
+            && !stdout.contains("parent-master-pin")
+            && !stdout.contains("999888777")
+            && !stdout.contains("should-not-leak"),
+        "wrapped child must NEVER see Autobuddy secrets or unexported .env entries: {stdout}"
+    );
+}

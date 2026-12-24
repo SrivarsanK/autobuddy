@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use autobuddy::cli::{Cli, dispatch};
+use autobuddy::cli::{Cli, SubCommand, dispatch};
 use clap::Parser;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
@@ -29,10 +29,14 @@ fn init_logging() {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    dotenvy::dotenv().ok();
+    let cli = Cli::parse();
+    // Do NOT mutate process environment from `.env` before `watch`, so wrapped commands
+    // never inherit `.env` secrets. `handle_watch` reads `.env` in memory only for `--notify`.
+    if !matches!(cli.command, Some(SubCommand::Watch { .. })) {
+        dotenvy::dotenv().ok();
+    }
     init_logging();
 
-    let cli = Cli::parse();
     match dispatch(cli).await {
         Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
         Err(err) => {

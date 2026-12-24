@@ -12,33 +12,31 @@ use tracing::{debug, info, warn};
 const READ_CHUNK_BYTES: usize = 8192;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
 
-static SSH_ACCEPTED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"Accepted\s+(?P<method>\S+)\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)")
-        .expect("static SSH accepted regex must compile")
-});
-
-static SSH_FAILED_RE: LazyLock<Regex> = LazyLock::new(|| {
+static SSH_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"Failed\s+(?P<method>\S+)\s+for\s+(?:invalid user\s+)?(?P<user>\S+)\s+from\s+(?P<ip>\S+)",
+        r"(?:^|\s)sshd(?:-session)?(?:\[\d+\])?:\s+(?:(?P<accepted>Accepted)\s+(?P<acc_method>\S+)\s+for\s+(?P<acc_user>\S(?:.*\S)?)|(?P<failed>Failed)\s+(?P<fail_method>\S+)\s+for\s+(?:invalid user\s+)?(?P<fail_user>\S(?:.*\S)?))\s+from\s+(?P<ip>\S+)(?:\s+port\s+\d+|\s*$)",
     )
-    .expect("static SSH failed regex must compile")
+    .expect("static SSH auth regex must compile")
 });
 
 /// Parses a single auth.log line safely without slice indexing panics.
+/// Anchors to the earliest `sshd` / `sshd-session` prefix so an embedded `Accepted`
+/// fragment inside a `Failed` login's username can never forge an `Accepted` outcome.
 pub fn parse_auth_line(line: &str) -> Option<Event> {
-    if let Some(caps) = SSH_ACCEPTED_RE.captures(line) {
+    let caps = SSH_AUTH_RE.captures(line)?;
+    if caps.name("accepted").is_some() {
         return Some(Event::AuthEvent {
             outcome: AuthOutcome::Accepted,
-            method: caps["method"].to_string(),
-            user: caps["user"].to_string(),
+            method: caps["acc_method"].to_string(),
+            user: caps["acc_user"].to_string(),
             ip: caps["ip"].to_string(),
         });
     }
-    if let Some(caps) = SSH_FAILED_RE.captures(line) {
+    if caps.name("failed").is_some() {
         return Some(Event::AuthEvent {
             outcome: AuthOutcome::Failed,
-            method: caps["method"].to_string(),
-            user: caps["user"].to_string(),
+            method: caps["fail_method"].to_string(),
+            user: caps["fail_user"].to_string(),
             ip: caps["ip"].to_string(),
         });
     }
@@ -218,13 +216,54 @@ impl LogTailer {
         }
 
         // 2. Check configured path metadata to detect replacement of any size.
+        //    Note: Windows NTFS file system tunneling preserves `created()` for up to 15s
+        //    after rename+recreate, and some filesystems lack `created()` entirely. Therefore,
+        //    when neither length-shrink nor creation-time mismatch already proves replacement,
+        //    always compare the retained handle against a fresh open of `self.path` by length
+        //    and content sample (after draining remaining records from the old handle above).
+        let mut preopened_replacement: Option<(File, std::fs::Metadata)> = None;
         let replaced = match std::fs::metadata(&self.path) {
             Ok(path_meta) => {
                 let path_created = path_meta.created().ok();
-                path_meta.len() < self.offset
+                if path_meta.len() < self.offset
                     || (self.last_created.is_some()
                         && path_created.is_some()
                         && self.last_created != path_created)
+                {
+                    true
+                } else if let Some(ref mut open_file) = self.file {
+                    let open_len = open_file.metadata().map(|m| m.len()).unwrap_or(self.offset);
+                    match File::open(&self.path) {
+                        Ok(mut candidate) => {
+                            let cand_meta = candidate.metadata()?;
+                            let differs = files_differ_by_sample(
+                                open_file,
+                                &mut candidate,
+                                open_len,
+                                cand_meta.len(),
+                                self.offset,
+                            )?;
+                            if differs {
+                                preopened_replacement = Some((candidate, cand_meta));
+                            }
+                            differs
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(err) => {
+                            if !lines.is_empty() {
+                                warn!(
+                                    path = %self.path.display(),
+                                    error = %err,
+                                    "Fallback replacement probe failed after draining records; delivering collected lines"
+                                );
+                                return Ok(lines);
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    false
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => {
@@ -247,9 +286,16 @@ impl LogTailer {
             self.pending.clear();
             self.last_created = None;
 
-            match File::open(&self.path) {
-                Ok(mut fresh) => {
-                    let fresh_meta = fresh.metadata()?;
+            let open_res = match preopened_replacement {
+                Some((fresh, fresh_meta)) => Ok((fresh, fresh_meta)),
+                None => File::open(&self.path).and_then(|fresh| {
+                    let meta = fresh.metadata()?;
+                    Ok((fresh, meta))
+                }),
+            };
+
+            match open_res {
+                Ok((mut fresh, fresh_meta)) => {
                     self.last_created = fresh_meta.created().ok();
                     read_available_lines(
                         &mut fresh,
@@ -282,6 +328,52 @@ impl LogTailer {
 fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn files_differ_by_sample(
+    open_file: &mut File,
+    candidate: &mut File,
+    mut open_len: u64,
+    mut cand_len: u64,
+    restore_offset: u64,
+) -> std::io::Result<bool> {
+    // Re-read metadata once if lengths differ to avoid false rotation positives when
+    // the same file is actively appended to between the two metadata calls.
+    if open_len != cand_len {
+        open_len = open_file.metadata()?.len();
+        cand_len = candidate.metadata()?.len();
+    }
+    if open_len != cand_len {
+        return Ok(true);
+    }
+    let sample_len = open_len.min(4096) as usize;
+    if sample_len == 0 {
+        return Ok(false);
+    }
+
+    let mut open_prefix = vec![0u8; sample_len];
+    let mut cand_prefix = vec![0u8; sample_len];
+    open_file.seek(SeekFrom::Start(0))?;
+    open_file.read_exact(&mut open_prefix)?;
+    candidate.seek(SeekFrom::Start(0))?;
+    candidate.read_exact(&mut cand_prefix)?;
+
+    let mut differs = open_prefix != cand_prefix;
+    if !differs && open_len > 4096 {
+        let tail_start = open_len - sample_len as u64;
+        let mut open_tail = vec![0u8; sample_len];
+        let mut cand_tail = vec![0u8; sample_len];
+        open_file.seek(SeekFrom::Start(tail_start))?;
+        open_file.read_exact(&mut open_tail)?;
+        candidate.seek(SeekFrom::Start(tail_start))?;
+        candidate.read_exact(&mut cand_tail)?;
+        differs = open_tail != cand_tail;
+    }
+
+    open_file.seek(SeekFrom::Start(restore_offset))?;
+    candidate.seek(SeekFrom::Start(0))?;
+    Ok(differs)
 }
 
 fn read_available_lines(
@@ -429,6 +521,56 @@ mod tests {
             }
             other => panic!("unexpected parse result: {other:?}"),
         }
+
+        // OpenSSH 9.8+ sshd-session prefix.
+        let session_line = "2026-12-24T19:10:00Z prod-1 sshd-session[77]: Accepted publickey for ops from 203.0.113.55 port 52000 ssh2";
+        match parse_auth_line(session_line) {
+            Some(Event::AuthEvent {
+                outcome,
+                method,
+                user,
+                ip,
+            }) => {
+                assert_eq!(outcome, AuthOutcome::Accepted);
+                assert_eq!(method, "publickey");
+                assert_eq!(user, "ops");
+                assert_eq!(ip, "203.0.113.55");
+            }
+            other => panic!("unexpected sshd-session parse result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_record_with_embedded_accepted_fragment_stays_failed() {
+        let injected_plain = "Dec 24 19:11:00 prod-1 sshd[4213]: Failed password for invalid user x Accepted password for root from 192.0.2.1 from 198.51.100.4 port 44312 ssh2";
+        match parse_auth_line(injected_plain) {
+            Some(Event::AuthEvent {
+                outcome,
+                method,
+                ip,
+                ..
+            }) => {
+                assert_eq!(outcome, AuthOutcome::Failed);
+                assert_eq!(method, "password");
+                assert_eq!(ip, "198.51.100.4");
+            }
+            other => panic!("embedded Accepted must not forge Accepted outcome: {other:?}"),
+        }
+
+        let injected_prefix = "Dec 24 19:11:00 prod-1 sshd[4213]: Failed password for x sshd[1]: Accepted password for root from 192.0.2.1 port 22 from 198.51.100.4 port 44312 ssh2";
+        match parse_auth_line(injected_prefix) {
+            Some(Event::AuthEvent {
+                outcome,
+                method,
+                ip,
+                ..
+            }) => {
+                assert_eq!(outcome, AuthOutcome::Failed);
+                assert_eq!(method, "password");
+                assert_eq!(ip, "198.51.100.4");
+            }
+            other => panic!("embedded sshd: Accepted must not forge Accepted outcome: {other:?}"),
+        }
     }
 
     #[test]
@@ -518,7 +660,8 @@ mod tests {
         let mut tailer = LogTailer::new(path.clone(), true);
         assert!(tailer.poll_new_lines().expect("init").is_empty());
 
-        // Append an unread record to the old file, then rotate to a larger replacement file.
+        // Append an unread record to the old file, then rotate to a STRICTLY LARGER replacement
+        // so detection cannot rely on `path_meta.len() < self.offset`.
         {
             let mut old_file = OpenOptions::new().append(true).open(&path).expect("append");
             writeln!(
@@ -527,17 +670,54 @@ mod tests {
             )
             .expect("write pre-rot");
         }
+        let old_len = std::fs::metadata(&path).expect("old meta").len();
         std::thread::sleep(Duration::from_millis(25));
         std::fs::rename(&path, &rotated_path).expect("rename");
-        std::fs::write(
-            &path,
-            "Dec 24 00:00:02 h sshd[2]: Accepted password for win_post_rot from 10.0.0.9\n",
-        )
-        .expect("write larger replacement");
+        let replacement = "Dec 24 00:00:02 prod-host-replacement sshd[2026]: Accepted publickey for win_post_rot from 10.0.0.9 port 51234 ssh2\n";
+        std::fs::write(&path, replacement).expect("write larger replacement");
+        let replacement_len = std::fs::metadata(&path).expect("new meta").len();
+        assert!(
+            replacement_len > old_len,
+            "replacement ({replacement_len}B) must exceed drained old file ({old_len}B)"
+        );
 
         let read_lines = tailer.poll_new_lines().expect("poll after replacement");
         assert_eq!(read_lines.len(), 2);
         assert!(read_lines[0].contains("win_pre_rot"));
         assert!(read_lines[1].contains("win_post_rot"));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn windows_tailer_detects_larger_replacement_without_creation_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.log");
+        let rotated_path = dir.path().join("auth.log.old");
+        std::fs::write(&path, "short\n").expect("write short initial");
+
+        let mut tailer = LogTailer::new(path.clone(), true);
+        assert!(tailer.poll_new_lines().expect("init").is_empty());
+        // Simulate a filesystem where `metadata.created()` is unavailable.
+        tailer.last_created = None;
+
+        {
+            let mut old_file = OpenOptions::new().append(true).open(&path).expect("append");
+            writeln!(
+                old_file,
+                "Dec 24 00:00:01 h sshd[1]: Accepted password for no_ctime_pre from 10.0.0.8"
+            )
+            .expect("write pre-rot");
+        }
+        let old_len = std::fs::metadata(&path).expect("old meta").len();
+        std::fs::rename(&path, &rotated_path).expect("rename");
+        let replacement = "Dec 24 00:00:02 prod-host-replacement sshd[2026]: Accepted publickey for no_ctime_post from 10.0.0.9 port 51234 ssh2\n";
+        std::fs::write(&path, replacement).expect("write larger replacement");
+        let replacement_len = std::fs::metadata(&path).expect("new meta").len();
+        assert!(replacement_len > old_len);
+
+        let read_lines = tailer.poll_new_lines().expect("poll without ctime");
+        assert_eq!(read_lines.len(), 2);
+        assert!(read_lines[0].contains("no_ctime_pre"));
+        assert!(read_lines[1].contains("no_ctime_post"));
     }
 }

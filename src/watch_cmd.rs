@@ -14,6 +14,14 @@ const MAX_LINE_BYTES: usize = 512;
 const STREAM_CHUNK_BYTES: usize = 4096;
 const TIMEOUT_DRAIN_DEADLINE: Duration = Duration::from_millis(500);
 
+/// Autobuddy administrative credentials scrubbed from wrapped child process environments.
+const SCRUBBED_AUTOBUDDY_ENV_VARS: &[&str] = &[
+    "TELEGRAM_BOT_TOKEN",
+    "MASTER_PIN",
+    "TELEGRAM_ALLOWED_CHAT_IDS",
+    "TELEGRAM_CHAT_ID",
+];
+
 #[derive(Debug, Clone)]
 pub struct WatchResult {
     pub command_display: String,
@@ -78,6 +86,11 @@ pub async fn run_watched_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    // Never expose Autobuddy's own Telegram/PIN credentials to wrapped child programs.
+    for var in SCRUBBED_AUTOBUDDY_ENV_VARS {
+        cmd.env_remove(var);
+    }
 
     // Put child into its own process group on Unix so timeout and interruption signals
     // terminate all descendants cleanly. Piping interactive TTY stdin prevents POSIX
@@ -179,48 +192,47 @@ pub async fn run_watched_command(
 
     // Keep timeout and interruption handling active while draining output pipes so a
     // lingering descendant holding stdout/stderr open cannot hang past deadline or Ctrl-C.
-    let mut drain_tasks = (stdout_task, stderr_task);
+    // Clear each JoinHandle immediately upon completion so cleanup never polls a completed handle.
+    let mut stdout_task = stdout_task;
+    let mut stderr_task = stderr_task;
     if timed_out || interrupted {
-        join_stream_task(drain_tasks.0.take(), true).await;
-        join_stream_task(drain_tasks.1.take(), true).await;
+        join_stream_task(stdout_task.take(), true).await;
+        join_stream_task(stderr_task.take(), true).await;
     } else {
-        let join_both = async {
-            if let Some(h) = drain_tasks.0.as_mut() {
-                let _ = h.await;
-            }
-            if let Some(h) = drain_tasks.1.as_mut() {
-                let _ = h.await;
-            }
-        };
-        match deadline_at {
-            Some(until) => {
-                let remaining = tokio::time::sleep_until(until);
-                tokio::pin!(remaining);
-                tokio::select! {
-                    () = join_both => {}
-                    () = &mut remaining => {
-                        terminate_pid_tree(child_pid).await;
-                        abort_stream_tasks(drain_tasks.0.take(), drain_tasks.1.take()).await;
-                        timed_out = true;
-                        exit_code = 124;
+        let mut remaining = deadline_at.map(|until| Box::pin(tokio::time::sleep_until(until)));
+        while stdout_task.is_some() || stderr_task.is_some() {
+            tokio::select! {
+                _ = async {
+                    if let Some(h) = stdout_task.as_mut() {
+                        let _ = h.await;
                     }
-                    sig_code = wait_interrupt_signal() => {
-                        terminate_pid_tree(child_pid).await;
-                        abort_stream_tasks(drain_tasks.0.take(), drain_tasks.1.take()).await;
-                        interrupted = true;
-                        exit_code = sig_code;
-                    }
+                }, if stdout_task.is_some() => {
+                    stdout_task = None;
                 }
-            }
-            None => {
-                tokio::select! {
-                    () = join_both => {}
-                    sig_code = wait_interrupt_signal() => {
-                        terminate_pid_tree(child_pid).await;
-                        abort_stream_tasks(drain_tasks.0.take(), drain_tasks.1.take()).await;
-                        interrupted = true;
-                        exit_code = sig_code;
+                _ = async {
+                    if let Some(h) = stderr_task.as_mut() {
+                        let _ = h.await;
                     }
+                }, if stderr_task.is_some() => {
+                    stderr_task = None;
+                }
+                () = async {
+                    if let Some(sleep) = remaining.as_mut() {
+                        sleep.await;
+                    }
+                }, if remaining.is_some() => {
+                    terminate_pid_tree(child_pid).await;
+                    abort_stream_tasks(stdout_task.take(), stderr_task.take()).await;
+                    timed_out = true;
+                    exit_code = 124;
+                    break;
+                }
+                sig_code = wait_interrupt_signal() => {
+                    terminate_pid_tree(child_pid).await;
+                    abort_stream_tasks(stdout_task.take(), stderr_task.take()).await;
+                    interrupted = true;
+                    exit_code = sig_code;
+                    break;
                 }
             }
         }
@@ -499,5 +511,24 @@ mod tests {
             "timeout cleanup took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_with_split_stdout_closed_and_stderr_held_open_returns_124_without_panic() {
+        let rules = Rules::default();
+        let res = run_watched_command(
+            "sh",
+            &[
+                "-c".to_string(),
+                "sleep 30 >/dev/null & sleep 0.1".to_string(),
+            ],
+            &rules,
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .expect("split stdout/stderr timeout must not panic");
+        assert!(res.timed_out);
+        assert_eq!(res.exit_code, 124);
     }
 }

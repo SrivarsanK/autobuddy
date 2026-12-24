@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use teloxide::repls::CommandReplExt;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tracing::{error, info, warn};
 
 #[cfg(target_os = "linux")]
@@ -368,11 +368,7 @@ async fn handle_watch(
         bail!("watch requires a command after `--`");
     };
 
-    let config = if config_path.exists() {
-        Config::load(config_path)?
-    } else {
-        Config::default_with_env()
-    };
+    let config = Config::load_for_watch(config_path, notify)?;
 
     let timeout = timeout_secs.map(Duration::from_secs);
     let result = run_watched_command(program, args, &config.rules, timeout).await?;
@@ -466,20 +462,17 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     }
 
     let (tx, mut rx) = mpsc::channel::<Event>(128);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut alert_engine =
         AlertEngine::new(current_config.thresholds.clone(), current_config.buddy_mode);
     let bot = TelegramBot::new(&current_config.telegram.bot_token, primary_chat_id);
+    let alerts = AlertDispatcher::spawn(bot.clone(), shutdown_rx);
     let auth_guard = Arc::new(Mutex::new(AuthGuard::new(
         allowed_chat_ids,
         &current_config.telegram.master_pin,
     )));
     let healer = Arc::new(Mutex::new(Healer::new(healer_cfg)));
-    let pending_auto_retries: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let outage_generations: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
-    let mut failed_alerts: VecDeque<(String, Severity)> = VecDeque::with_capacity(32);
-    let mut alert_retry_ticker = tokio::time::interval(Duration::from_secs(30));
-    alert_retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let heal_coordinator = Arc::new(Mutex::new(AutoHealCoordinator::default()));
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -593,6 +586,8 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     let _ = sd_notify::notify(&[NotifyState::Ready]);
 
     // Main event loop with graceful shutdown.
+    // Outbound Telegram sends are handled asynchronously by `AlertDispatcher` so slow
+    // network delivery can never block watcher events, healing, mode updates, or shutdown.
     loop {
         tokio::select! {
             Some(event) = rx.recv() => {
@@ -604,8 +599,8 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                             "chatty" => BuddyMode::Chatty,
                             _ => {
                                 warn!(mode = %name, "Ignoring unknown mode name");
-                                let _ = bot.send_alert(
-                                    &format!("Unknown mode `{name}`. Valid modes: silent, normal, chatty."),
+                                alerts.enqueue(
+                                    format!("Unknown mode `{name}`. Valid modes: silent, normal, chatty."),
                                     Severity::Warning,
                                 ).await;
                                 continue;
@@ -617,38 +612,28 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                             Ok(()) => {
                                 alert_engine.set_mode(new_mode);
                                 current_config.buddy_mode = new_mode;
-                                let _ = bot.send_alert(
-                                    &format!("Mode persisted: {new_mode:?}"),
+                                alerts.enqueue(
+                                    format!("Mode persisted: {new_mode:?}"),
                                     Severity::Info,
                                 ).await;
                             }
                             Err(err) => {
                                 error!(error = %err, "Failed to persist mode override; keeping previous mode");
-                                let _ = bot.send_alert(
-                                    &format!("Failed to persist mode change (previous mode kept): {err}"),
+                                alerts.enqueue(
+                                    format!("Failed to persist mode change (previous mode kept): {err}"),
                                     Severity::Warning,
                                 ).await;
                             }
                         }
                     }
                     Event::ServiceRecovered { ref name, kind } => {
-                        if kind == ServiceKind::SystemdUnit {
-                            {
-                                let mut gens = outage_generations.lock().await;
-                                let entry = gens.entry(name.clone()).or_insert(0);
-                                *entry = entry.saturating_add(1);
-                            }
-                            let mut pending = pending_auto_retries.lock().await;
-                            if let Some(handle) = pending.remove(name) {
-                                handle.abort();
-                                info!(unit = %name, "Canceled deferred auto-heal timer after unit recovery");
-                            }
-                        }
-                        if let Some((msg, sev)) = alert_engine.process(&event)
-                            && let Err(err) = bot.send_alert(&msg, sev).await
+                        if kind == ServiceKind::SystemdUnit
+                            && heal_coordinator.lock().await.on_service_recovered(name)
                         {
-                            error!(error = %err, "Failed to send Telegram alert; queued for retry");
-                            enqueue_failed_alert(&mut failed_alerts, msg, sev);
+                            info!(unit = %name, "Canceled deferred auto-heal timer after unit recovery");
+                        }
+                        if let Some((msg, sev)) = alert_engine.process(&event) {
+                            alerts.enqueue(msg, sev).await;
                         }
                     }
                     Event::ServiceDown { ref name, kind, .. } => {
@@ -660,17 +645,11 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                         };
 
                         if should_auto_heal {
-                            let generation = {
-                                let mut gens = outage_generations.lock().await;
-                                let entry = gens.entry(name.clone()).or_insert(0);
-                                *entry = entry.saturating_add(1);
-                                *entry
-                            };
+                            let generation = heal_coordinator.lock().await.on_service_down(name);
                             spawn_heal_task(
                                 Arc::clone(&healer),
-                                Arc::clone(&pending_auto_retries),
-                                Arc::clone(&outage_generations),
-                                bot.clone(),
+                                Arc::clone(&heal_coordinator),
+                                alerts.clone(),
                                 name.clone(),
                                 true,
                                 Some(generation),
@@ -681,48 +660,29 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                             } else {
                                 msg
                             };
-                            if let Err(err) = bot.send_alert(&guidance, sev).await {
-                                error!(error = %err, "Failed to send Telegram alert; queued for retry");
-                                enqueue_failed_alert(&mut failed_alerts, guidance, sev);
-                            }
+                            alerts.enqueue(guidance, sev).await;
                         }
                     }
                     Event::HealRequest { name } => {
                         spawn_heal_task(
                             Arc::clone(&healer),
-                            Arc::clone(&pending_auto_retries),
-                            Arc::clone(&outage_generations),
-                            bot.clone(),
+                            Arc::clone(&heal_coordinator),
+                            alerts.clone(),
                             name,
                             false,
                             None,
                         );
                     }
                     other => {
-                        if let Some((msg, sev)) = alert_engine.process(&other)
-                            && let Err(err) = bot.send_alert(&msg, sev).await
-                        {
-                            error!(error = %err, "Failed to send Telegram alert; queued for retry");
-                            enqueue_failed_alert(&mut failed_alerts, msg, sev);
-                        }
-                    }
-                }
-            }
-            _ = alert_retry_ticker.tick(), if !failed_alerts.is_empty() => {
-                while let Some((msg, sev)) = failed_alerts.front().cloned() {
-                    match bot.send_alert(&msg, sev).await {
-                        Ok(()) => {
-                            failed_alerts.pop_front();
-                        }
-                        Err(err) => {
-                            warn!(error = %err, pending = failed_alerts.len(), "Retry Telegram delivery still failing");
-                            break;
+                        if let Some((msg, sev)) = alert_engine.process(&other) {
+                            alerts.enqueue(msg, sev).await;
                         }
                     }
                 }
             }
             _ = shutdown_signal() => {
                 info!("Shutting down autobuddy gracefully");
+                let _ = shutdown_tx.send(true);
                 #[cfg(target_os = "linux")]
                 let _ = sd_notify::notify(&[NotifyState::Stopping]);
                 break;
@@ -733,19 +693,195 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-fn enqueue_failed_alert(queue: &mut VecDeque<(String, Severity)>, msg: String, sev: Severity) {
-    const MAX_RETRY_QUEUE: usize = 32;
-    if queue.len() >= MAX_RETRY_QUEUE {
-        queue.pop_front();
-    }
-    queue.push_back((msg, sev));
+const MAX_ALERT_QUEUE: usize = 64;
+const ALERT_RETRY_BASE_SECS: u64 = 5;
+const ALERT_RETRY_MAX_SECS: u64 = 30;
+const UNKNOWN_STATE_RETRY_BASE: Duration = Duration::from_secs(10);
+const UNKNOWN_STATE_RETRY_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+struct QueuedAlert {
+    id: u64,
+    msg: String,
+    sev: Severity,
 }
 
-fn spawn_heal_task(
-    healer: Arc<Mutex<Healer>>,
-    pending_auto_retries: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
-    outage_generations: Arc<Mutex<HashMap<String, u64>>>,
-    bot: TelegramBot,
+#[derive(Default)]
+struct AlertQueueState {
+    next_id: u64,
+    items: VecDeque<QueuedAlert>,
+}
+
+/// Non-blocking outbound Telegram alert dispatcher backed by a dedicated delivery worker.
+/// Retains failed alerts (including auto-heal outcomes) in a bounded retry queue and
+/// honors graceful shutdown immediately.
+#[derive(Clone)]
+struct AlertDispatcher {
+    state: Arc<Mutex<AlertQueueState>>,
+    notify: Arc<Notify>,
+}
+
+impl AlertDispatcher {
+    fn spawn(bot: TelegramBot, mut shutdown_rx: watch::Receiver<bool>) -> Self {
+        let state = Arc::new(Mutex::new(AlertQueueState::default()));
+        let notify = Arc::new(Notify::new());
+        let worker_state = Arc::clone(&state);
+        let worker_notify = Arc::clone(&notify);
+
+        tokio::spawn(async move {
+            let mut retry_delay_secs = ALERT_RETRY_BASE_SECS;
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let next = { worker_state.lock().await.items.front().cloned() };
+                let Some(item) = next else {
+                    tokio::select! {
+                        () = worker_notify.notified() => continue,
+                        _ = shutdown_rx.changed() => break,
+                    }
+                };
+
+                let send_res = tokio::select! {
+                    res = bot.send_alert(&item.msg, item.sev) => res,
+                    _ = shutdown_rx.changed() => break,
+                };
+
+                match send_res {
+                    Ok(()) => {
+                        let mut guard = worker_state.lock().await;
+                        if guard.items.front().is_some_and(|head| head.id == item.id) {
+                            guard.items.pop_front();
+                        }
+                        retry_delay_secs = ALERT_RETRY_BASE_SECS;
+                    }
+                    Err(err) => {
+                        let pending = worker_state.lock().await.items.len();
+                        warn!(
+                            error = %err,
+                            pending,
+                            retry_in_secs = retry_delay_secs,
+                            "Telegram alert delivery failed; retaining in retry queue"
+                        );
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(retry_delay_secs)) => {}
+                            _ = shutdown_rx.changed() => break,
+                        }
+                        retry_delay_secs =
+                            (retry_delay_secs.saturating_mul(2)).min(ALERT_RETRY_MAX_SECS);
+                    }
+                }
+            }
+        });
+
+        Self { state, notify }
+    }
+
+    #[cfg(test)]
+    fn recording() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AlertQueueState::default())),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    async fn enqueue(&self, msg: String, sev: Severity) {
+        let mut guard = self.state.lock().await;
+        if guard.items.len() >= MAX_ALERT_QUEUE {
+            // Prefer evicting the oldest non-Critical alert before dropping a Critical alert.
+            if let Some(pos) = guard.items.iter().position(|a| a.sev < Severity::Critical) {
+                guard.items.remove(pos);
+            } else {
+                guard.items.pop_front();
+            }
+        }
+        guard.next_id = guard.next_id.saturating_add(1);
+        let id = guard.next_id;
+        guard.items.push_back(QueuedAlert { id, msg, sev });
+        drop(guard);
+        self.notify.notify_one();
+    }
+}
+
+struct PendingRetry {
+    generation: u64,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+/// Synchronizes per-unit outage generations and deferred auto-heal timers under a single lock
+/// so an obsolete cooldown task can never occupy, suppress, or clear a newer outage's retry slot.
+#[derive(Default)]
+struct AutoHealCoordinator {
+    generations: HashMap<String, u64>,
+    pending_retries: HashMap<String, PendingRetry>,
+}
+
+impl AutoHealCoordinator {
+    fn on_service_down(&mut self, unit: &str) -> u64 {
+        let entry = self.generations.entry(unit.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        let generation = *entry;
+        if let Some(prev) = self.pending_retries.remove(unit) {
+            prev.abort_handle.abort();
+        }
+        generation
+    }
+
+    fn on_service_recovered(&mut self, unit: &str) -> bool {
+        let entry = self.generations.entry(unit.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        if let Some(prev) = self.pending_retries.remove(unit) {
+            prev.abort_handle.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_generation_current(&self, unit: &str, expected_gen: u64) -> bool {
+        self.generations.get(unit).copied() == Some(expected_gen)
+    }
+
+    fn try_register_retry<F>(&mut self, unit: &str, expected_gen: u64, spawn_timer: F) -> bool
+    where
+        F: FnOnce() -> tokio::task::AbortHandle,
+    {
+        if !self.is_generation_current(unit, expected_gen) {
+            return false;
+        }
+        if let Some(existing) = self.pending_retries.get(unit) {
+            if existing.generation == expected_gen {
+                return false;
+            }
+            existing.abort_handle.abort();
+        }
+        let abort_handle = spawn_timer();
+        self.pending_retries.insert(
+            unit.to_string(),
+            PendingRetry {
+                generation: expected_gen,
+                abort_handle,
+            },
+        );
+        true
+    }
+
+    fn take_active_retry(&mut self, unit: &str, expected_gen: u64) -> bool {
+        if self
+            .pending_retries
+            .get(unit)
+            .is_some_and(|entry| entry.generation == expected_gen)
+        {
+            self.pending_retries.remove(unit);
+        }
+        self.is_generation_current(unit, expected_gen)
+    }
+}
+
+fn spawn_heal_task<E: ServiceExecutor + 'static>(
+    healer: Arc<Mutex<Healer<E>>>,
+    coordinator: Arc<Mutex<AutoHealCoordinator>>,
+    alerts: AlertDispatcher,
     unit: String,
     automatic: bool,
     expected_generation: Option<u64>,
@@ -756,12 +892,14 @@ fn spawn_heal_task(
         } else {
             "Manual heal"
         };
-        if let Some(expected_gen) = expected_generation {
-            let current_gen = outage_generations.lock().await.get(&unit).copied();
-            if current_gen != Some(expected_gen) {
-                info!(unit = %unit, "Skipping stale auto-heal task after newer state transition");
-                return;
-            }
+        if let Some(expected_gen) = expected_generation
+            && !coordinator
+                .lock()
+                .await
+                .is_generation_current(&unit, expected_gen)
+        {
+            info!(unit = %unit, "Skipping stale auto-heal task after newer state transition");
+            return;
         }
         let (admission, executor, check_timeout) = {
             let mut guard = healer.lock().await;
@@ -835,68 +973,109 @@ fn spawn_heal_task(
         };
 
         info!(unit = %unit, outcome = %msg, "Heal operation finished");
-        if let Err(err) = bot.send_alert(&msg, sev).await {
-            error!(error = %err, "Failed to report heal outcome to Telegram");
-        }
+        alerts.enqueue(msg, sev).await;
 
-        if let Some(delay_secs) = retry_delay_secs {
-            if let Some(expected_gen) = expected_generation {
-                let current_gen = outage_generations.lock().await.get(&unit).copied();
-                if current_gen != Some(expected_gen) {
-                    return;
-                }
-            }
-            let mut pending = pending_auto_retries.lock().await;
-            if !pending.contains_key(&unit) {
-                let healer_retry = Arc::clone(&healer);
-                let pending_retry = Arc::clone(&pending_auto_retries);
-                let gens_retry = Arc::clone(&outage_generations);
-                let bot_retry = bot.clone();
-                let unit_retry = unit.clone();
-                let handle = tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                    {
-                        let mut map = pending_retry.lock().await;
-                        map.remove(&unit_retry);
-                    }
-                    if let Some(expected_gen) = expected_generation {
-                        let current_gen = gens_retry.lock().await.get(&unit_retry).copied();
-                        if current_gen != Some(expected_gen) {
-                            info!(unit = %unit_retry, "Deferred auto-heal skipped: outage generation changed");
-                            return;
-                        }
-                    }
-                    match executor.unit_state(&unit_retry, check_timeout).await {
-                        UnitState::Inactive => {}
-                        UnitState::Active => {
-                            info!(unit = %unit_retry, "Deferred auto-heal skipped: unit already active");
-                            return;
-                        }
-                        UnitState::Unknown(reason) => {
-                            warn!(unit = %unit_retry, reason = %reason, "Deferred auto-heal skipped: unit state unknown");
-                            return;
-                        }
-                    }
-                    let still_allowed = {
-                        let guard = healer_retry.lock().await;
-                        guard.auto_heal_enabled() && guard.is_unit_allowed(&unit_retry)
-                    };
-                    if still_allowed {
-                        spawn_heal_task(
-                            healer_retry,
-                            pending_retry,
-                            gens_retry,
-                            bot_retry,
-                            unit_retry,
-                            true,
-                            expected_generation,
-                        );
-                    }
-                });
-                pending.insert(unit.clone(), handle.abort_handle());
-            }
+        if let (Some(delay_secs), Some(expected_gen)) = (retry_delay_secs, expected_generation) {
+            schedule_deferred_auto_heal(
+                healer,
+                coordinator,
+                executor,
+                check_timeout,
+                alerts,
+                unit,
+                expected_gen,
+                Duration::from_secs(delay_secs),
+                UNKNOWN_STATE_RETRY_BASE,
+                UNKNOWN_STATE_RETRY_MAX,
+            )
+            .await;
         }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_deferred_auto_heal<E: ServiceExecutor + 'static>(
+    healer: Arc<Mutex<Healer<E>>>,
+    coordinator: Arc<Mutex<AutoHealCoordinator>>,
+    executor: Arc<E>,
+    check_timeout: Duration,
+    alerts: AlertDispatcher,
+    unit: String,
+    expected_gen: u64,
+    delay: Duration,
+    unknown_retry_delay: Duration,
+    unknown_retry_max: Duration,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let mut coord = coordinator.lock().await;
+        let healer_retry = Arc::clone(&healer);
+        let coord_retry = Arc::clone(&coordinator);
+        let executor_retry = Arc::clone(&executor);
+        let alerts_retry = alerts.clone();
+        let unit_retry = unit.clone();
+        coord.try_register_retry(&unit, expected_gen, move || {
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let still_current = {
+                    let mut c = coord_retry.lock().await;
+                    c.take_active_retry(&unit_retry, expected_gen)
+                };
+                if !still_current {
+                    info!(unit = %unit_retry, "Deferred auto-heal skipped: outage generation changed");
+                    return;
+                }
+                match executor_retry.unit_state(&unit_retry, check_timeout).await {
+                    UnitState::Inactive => {}
+                    UnitState::Active => {
+                        info!(unit = %unit_retry, "Deferred auto-heal skipped: unit already active");
+                        return;
+                    }
+                    UnitState::Unknown(reason) => {
+                        let next_delay = unknown_retry_delay.min(unknown_retry_max);
+                        let next_backoff = next_delay
+                            .checked_mul(2)
+                            .unwrap_or(unknown_retry_max)
+                            .min(unknown_retry_max);
+                        warn!(
+                            unit = %unit_retry,
+                            reason = %reason,
+                            retry_in_ms = next_delay.as_millis(),
+                            "Deferred auto-heal state check returned Unknown; scheduling bounded re-check"
+                        );
+                        schedule_deferred_auto_heal(
+                            healer_retry,
+                            coord_retry,
+                            executor_retry,
+                            check_timeout,
+                            alerts_retry,
+                            unit_retry,
+                            expected_gen,
+                            next_delay,
+                            next_backoff,
+                            unknown_retry_max,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                let still_allowed = {
+                    let guard = healer_retry.lock().await;
+                    guard.auto_heal_enabled() && guard.is_unit_allowed(&unit_retry)
+                };
+                if still_allowed {
+                    spawn_heal_task(
+                        healer_retry,
+                        coord_retry,
+                        alerts_retry,
+                        unit_retry,
+                        true,
+                        Some(expected_gen),
+                    );
+                }
+            });
+            handle.abort_handle()
+        });
+    })
 }
 
 async fn shutdown_signal() {
@@ -919,5 +1098,226 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::HealerConfig;
+    use crate::healer::{BoxFuture, ExecOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct ScriptedExecutor {
+        states: Arc<std::sync::Mutex<VecDeque<UnitState>>>,
+        restarts: Arc<AtomicUsize>,
+    }
+
+    impl ServiceExecutor for ScriptedExecutor {
+        fn restart_unit<'a>(
+            &'a self,
+            _unit: &'a str,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, ExecOutcome> {
+            self.restarts.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { ExecOutcome::Success })
+        }
+
+        fn unit_state<'a>(
+            &'a self,
+            _unit: &'a str,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, UnitState> {
+            let next = self
+                .states
+                .lock()
+                .expect("states lock")
+                .pop_front()
+                .unwrap_or(UnitState::Active);
+            Box::pin(async move { next })
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_heal_coordinator_prevents_stale_timer_from_blocking_new_outage() {
+        let mut coord = AutoHealCoordinator::default();
+
+        // Outage 1 starts (gen 1), then recovers (gen 2), then Outage 2 starts (gen 3).
+        let gen1 = coord.on_service_down("nginx.service");
+        assert_eq!(gen1, 1);
+        assert!(!coord.on_service_recovered("nginx.service"));
+        let gen2 = coord.on_service_down("nginx.service");
+        assert_eq!(gen2, 3);
+
+        // Stale cooldown task from Outage 1 arrives late and tries to register a timer.
+        let stale_registered = coord.try_register_retry("nginx.service", gen1, || {
+            tokio::spawn(async {}).abort_handle()
+        });
+        assert!(
+            !stale_registered,
+            "stale generation must not occupy retry slot"
+        );
+
+        // Outage 2 registers its deferred retry cleanly.
+        let fresh_registered = coord.try_register_retry("nginx.service", gen2, || {
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            })
+            .abort_handle()
+        });
+        assert!(
+            fresh_registered,
+            "current outage must retain its retry slot"
+        );
+
+        // Stale take_active_retry must neither clear Outage 2's timer nor report current.
+        assert!(!coord.take_active_retry("nginx.service", gen1));
+        assert!(
+            coord.pending_retries.contains_key("nginx.service"),
+            "stale wake must not remove newer outage's pending retry"
+        );
+        assert!(coord.on_service_recovered("nginx.service"));
+    }
+
+    #[tokio::test]
+    async fn deferred_auto_heal_rechecks_after_unknown_and_enqueues_outcome_alert() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        // 1st deferred check: Unknown (timeout) -> must re-check, 0 restarts
+        // 2nd deferred check: Inactive -> triggers heal restart
+        // 3rd check (verify inside execute_permit): Active -> RestartedVerified
+        let states = Arc::new(std::sync::Mutex::new(VecDeque::from([
+            UnitState::Unknown("systemctl timed out".to_string()),
+            UnitState::Inactive,
+            UnitState::Active,
+        ])));
+        let executor = Arc::new(ScriptedExecutor {
+            states,
+            restarts: Arc::clone(&restarts),
+        });
+        let healer_cfg = HealerConfig {
+            auto_heal: true,
+            allowed_heal_units: vec!["nginx.service".to_string()],
+            max_restarts: 3,
+            window_secs: 600,
+            base_backoff_secs: 1,
+            max_backoff_secs: 10,
+            command_timeout_secs: 5,
+            verify_delay_secs: 0,
+            state_path: Some(dir.path().join("healer-state.toml")),
+        };
+        let healer = Arc::new(Mutex::new(Healer::with_executor(
+            healer_cfg,
+            (*executor).clone(),
+        )));
+        let coordinator = Arc::new(Mutex::new(AutoHealCoordinator::default()));
+        let alerts = AlertDispatcher::recording();
+
+        let generation = coordinator.lock().await.on_service_down("nginx.service");
+        schedule_deferred_auto_heal(
+            Arc::clone(&healer),
+            Arc::clone(&coordinator),
+            executor,
+            Duration::from_secs(2),
+            alerts.clone(),
+            "nginx.service".to_string(),
+            generation,
+            Duration::from_millis(15),
+            Duration::from_millis(15),
+            Duration::from_millis(30),
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while restarts.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            1,
+            "deferred auto-heal must retry after transient Unknown and restart once confirmed Inactive"
+        );
+
+        let alert_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_heal_alert = false;
+        while tokio::time::Instant::now() < alert_deadline {
+            let guard = alerts.state.lock().await;
+            if guard
+                .items
+                .iter()
+                .any(|item| item.msg.contains("Auto-heal succeeded for `nginx.service`"))
+            {
+                saw_heal_alert = true;
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_heal_alert,
+            "auto-heal outcome must be enqueued into the retryable alert queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_auto_heal_stops_unknown_rechecks_when_generation_advances() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let states = Arc::new(std::sync::Mutex::new(VecDeque::from([
+            UnitState::Unknown("transient timeout".to_string()),
+            UnitState::Inactive,
+        ])));
+        let executor = Arc::new(ScriptedExecutor {
+            states,
+            restarts: Arc::clone(&restarts),
+        });
+        let healer_cfg = HealerConfig {
+            auto_heal: true,
+            allowed_heal_units: vec!["nginx.service".to_string()],
+            max_restarts: 3,
+            window_secs: 600,
+            base_backoff_secs: 1,
+            max_backoff_secs: 10,
+            command_timeout_secs: 5,
+            verify_delay_secs: 0,
+            state_path: Some(dir.path().join("healer-state.toml")),
+        };
+        let healer = Arc::new(Mutex::new(Healer::with_executor(
+            healer_cfg,
+            (*executor).clone(),
+        )));
+        let coordinator = Arc::new(Mutex::new(AutoHealCoordinator::default()));
+        let alerts = AlertDispatcher::recording();
+
+        let generation = coordinator.lock().await.on_service_down("nginx.service");
+        schedule_deferred_auto_heal(
+            Arc::clone(&healer),
+            Arc::clone(&coordinator),
+            executor,
+            Duration::from_secs(2),
+            alerts,
+            "nginx.service".to_string(),
+            generation,
+            Duration::from_millis(10),
+            Duration::from_millis(80),
+            Duration::from_millis(160),
+        )
+        .await;
+
+        // Wait for first Unknown check to re-schedule, then advance generation via recovery.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(
+            coordinator
+                .lock()
+                .await
+                .on_service_recovered("nginx.service")
+        );
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "recovery must cancel pending Unknown re-checks and prevent restarts"
+        );
     }
 }
