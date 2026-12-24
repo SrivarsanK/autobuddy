@@ -446,7 +446,7 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             loop {
                 ticker.tick().await;
-                let _ = sd_notify::notify(false, &[NotifyState::Watchdog]);
+                let _ = sd_notify::notify(&[NotifyState::Watchdog]);
             }
         });
     }
@@ -540,7 +540,7 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     });
 
     #[cfg(target_os = "linux")]
-    let _ = sd_notify::notify(false, &[NotifyState::Ready]);
+    let _ = sd_notify::notify(&[NotifyState::Ready]);
 
     // Main event loop with graceful shutdown.
     loop {
@@ -618,7 +618,7 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
             _ = shutdown_signal() => {
                 info!("Shutting down autobuddy gracefully");
                 #[cfg(target_os = "linux")]
-                let _ = sd_notify::notify(false, &[NotifyState::Stopping]);
+                let _ = sd_notify::notify(&[NotifyState::Stopping]);
                 break;
             }
         }

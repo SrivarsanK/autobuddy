@@ -9,6 +9,7 @@ use teloxide::utils::markdown::escape as md_escape;
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
+#[allow(unreachable_code)]
 #[derive(BotCommands, Clone)]
 #[command(
     rename_rule = "lowercase",
