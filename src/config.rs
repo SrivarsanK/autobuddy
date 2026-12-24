@@ -115,18 +115,18 @@ impl TelegramConfig {
     }
 
     /// Primary destination chat ID for outbound proactive alerts.
+    /// Preserves explicit legacy `chat_id` as the default incident recipient when configured,
+    /// before falling back to file-backed and environment-backed allowlists.
     pub fn primary_chat_id(&self) -> Option<i64> {
-        self.allowed_chat_ids
-            .iter()
-            .copied()
-            .find(|&id| id != 0)
+        self.chat_id
+            .filter(|&id| id != 0)
+            .or_else(|| self.allowed_chat_ids.iter().copied().find(|&id| id != 0))
             .or_else(|| {
                 self.env_allowed_chat_ids
                     .iter()
                     .copied()
                     .find(|&id| id != 0)
             })
-            .or_else(|| self.chat_id.filter(|&id| id != 0))
     }
 }
 
@@ -361,19 +361,23 @@ impl Config {
 
     /// Loads config and overlays variables from an optional EnvironmentFile-compatible file
     /// without invoking a shell or mutating process environment variables.
+    /// When `env_file` is `Some`, ONLY that file's variables are consulted (no fallback to the
+    /// caller's process environment), matching systemd's isolated `EnvironmentFile=` context.
     pub fn load_with_env_file<P: AsRef<Path>>(
         path: P,
         env_file: Option<&Path>,
     ) -> Result<Self, ConfigError> {
+        let isolated = env_file.is_some();
         let file_vars = match env_file {
             Some(env_path) => parse_env_file(env_path)?,
             None => HashMap::new(),
         };
         Self::load_with_env(path, |key| {
-            file_vars
-                .get(key)
-                .cloned()
-                .or_else(|| std::env::var(key).ok())
+            if isolated {
+                file_vars.get(key).cloned()
+            } else {
+                std::env::var(key).ok()
+            }
         })
     }
 
@@ -492,6 +496,21 @@ impl Config {
     }
 
     pub fn validate(&self, require_telegram: bool) -> ValidationReport {
+        self.validate_with_mode(require_telegram, require_telegram)
+    }
+
+    /// Validates configuration for outbound-only Telegram notifications (`autobuddy watch --notify`):
+    /// rejects plaintext TOML secrets and invalid config, requires bot_token + chat ID,
+    /// and does NOT require an inbound administration MASTER_PIN.
+    pub fn validate_outbound_telegram(&self) -> ValidationReport {
+        self.validate_with_mode(true, false)
+    }
+
+    fn validate_with_mode(
+        &self,
+        require_telegram_outbound: bool,
+        require_master_pin: bool,
+    ) -> ValidationReport {
         let mut report = ValidationReport::default();
 
         // 1. Refuse plaintext secrets in TOML file.
@@ -639,7 +658,8 @@ impl Config {
         let has_token = !self.telegram.bot_token.trim().is_empty();
         let has_pin = !self.telegram.master_pin.trim().is_empty();
         let has_chats = !self.telegram.effective_chat_ids().is_empty();
-        report.has_telegram_credentials = has_token && has_pin && has_chats;
+        report.has_telegram_credentials =
+            has_token && has_chats && (!require_master_pin || has_pin);
 
         if has_pin && self.telegram.master_pin.len() < 6 {
             report.warnings.push(
@@ -648,13 +668,13 @@ impl Config {
             );
         }
 
-        if require_telegram {
+        if require_telegram_outbound {
             if !has_token {
                 report
                     .errors
                     .push("TELEGRAM_BOT_TOKEN is required to run the Telegram daemon".to_string());
             }
-            if !has_pin {
+            if require_master_pin && !has_pin {
                 report.errors.push(
                     "MASTER_PIN is required to authorize /mode and /heal commands".to_string(),
                 );
@@ -665,7 +685,7 @@ impl Config {
                         .to_string(),
                 );
             }
-        } else if !report.has_telegram_credentials {
+        } else if !(has_token && has_pin && has_chats) {
             report.warnings.push(
                 "Telegram credentials/allowlist not fully configured (ok for local CLI commands; required for `autobuddy run`)"
                     .to_string(),
@@ -692,8 +712,71 @@ pub fn validate_http_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct ModeOverrideState {
+    buddy_mode: BuddyMode,
+}
+
+/// Computes the daemon-owned runtime mode override file path so `/mode` never overwrites
+/// the operator-owned `autobuddy.toml` (eliminating allowlist edit races and preserving
+/// legacy v0.1 rollback compatibility).
+pub fn default_mode_state_path(config_path: &Path, healer_state_path: Option<&Path>) -> PathBuf {
+    let base_dir = healer_state_path
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| config_path.parent().filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(|| Path::new("."));
+    base_dir.join("autobuddy.mode.toml")
+}
+
+/// Loads a previously persisted runtime `buddy_mode` override, if present and valid.
+pub fn load_mode_override(path: &Path) -> Option<BuddyMode> {
+    let content = fs::read_to_string(path).ok()?;
+    match toml::from_str::<ModeOverrideState>(&content) {
+        Ok(state) => Some(state.buddy_mode),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Ignoring unreadable mode override state file"
+            );
+            None
+        }
+    }
+}
+
+/// Atomically persists the daemon's runtime `buddy_mode` to its own state file without
+/// touching operator-owned `autobuddy.toml`.
+pub fn save_mode_override(path: &Path, mode: BuddyMode) -> Result<(), ConfigError> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(dir).map_err(|source| ConfigError::Write {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|source| ConfigError::Write {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let body = toml::to_string_pretty(&ModeOverrideState { buddy_mode: mode })?;
+    temp.write_all(body.as_bytes())
+        .and_then(|()| temp.flush())
+        .map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    temp.persist(path).map_err(|err| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: err.error,
+    })?;
+    Ok(())
+}
+
 /// Parses a systemd `EnvironmentFile=` style key/value file as pure data (no shell execution
-/// and no `$VAR` expansion).
+/// and no `$VAR` expansion), supporting quoted values that span multiple physical lines.
 pub fn parse_env_file(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
     let content = fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.to_path_buf(),
@@ -701,22 +784,77 @@ pub fn parse_env_file(path: &Path) -> Result<HashMap<String, String>, ConfigErro
     })?;
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
     let mut vars = HashMap::new();
+    let mut active_key: Option<String> = None;
+    let mut active_quote: Option<char> = None;
+    let mut active_val = String::new();
+
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        if let Some(quote) = active_quote {
+            active_val.push('\n');
+            active_val.push_str(raw_line);
+            if has_closing_quote(&active_val, quote) {
+                if let Some(key) = active_key.take() {
+                    vars.insert(key, decode_env_value(active_val.trim()));
+                }
+                active_val.clear();
+                active_quote = None;
+            }
             continue;
         }
-        let Some((key, raw_val)) = line.split_once('=') else {
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, raw_val)) = raw_line.split_once('=') else {
             continue;
         };
         let key = key.trim();
         if key.is_empty() {
             continue;
         }
-        let val = decode_env_value(raw_val.trim());
-        vars.insert(key.to_string(), val);
+        let val_start = raw_val.trim_start();
+        if let Some(quote) = val_start.chars().next().filter(|&c| c == '"' || c == '\'') {
+            if has_closing_quote(val_start, quote) {
+                vars.insert(key.to_string(), decode_env_value(val_start.trim_end()));
+            } else {
+                active_key = Some(key.to_string());
+                active_quote = Some(quote);
+                active_val.clear();
+                active_val.push_str(val_start);
+            }
+        } else {
+            vars.insert(key.to_string(), decode_env_value(val_start.trim_end()));
+        }
     }
+
+    if let Some(key) = active_key.take() {
+        vars.insert(key, decode_env_value(active_val.trim()));
+    }
+
     Ok(vars)
+}
+
+fn has_closing_quote(val: &str, quote: char) -> bool {
+    let mut chars = val.chars();
+    if chars.next() != Some(quote) {
+        return false;
+    }
+    let mut escaped = false;
+    for c in chars {
+        if quote == '"' && escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == '"' && c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == quote {
+            return true;
+        }
+    }
+    false
 }
 
 fn decode_env_value(raw: &str) -> String {
@@ -961,7 +1099,7 @@ auto_heal = false
         let env_path = dir.path().join("autobuddy.env");
         fs::write(
             &env_path,
-            "\u{feff}TELEGRAM_BOT_TOKEN=\"123:tok$HOME\\\"val\"\n# comment\nMASTER_PIN=\"abc'def$123\"\n",
+            "\u{feff}TELEGRAM_BOT_TOKEN=\"123:tok$HOME\\\"val\"\n# comment\nMASTER_PIN=\"abc'def$123\"\nTELEGRAM_ALLOWED_CHAT_IDS=\"11111,\n22222\"\n",
         )
         .expect("write env");
 
@@ -974,6 +1112,61 @@ auto_heal = false
             parsed.get("MASTER_PIN").map(String::as_str),
             Some("abc'def$123")
         );
+        assert_eq!(
+            parsed.get("TELEGRAM_ALLOWED_CHAT_IDS").map(String::as_str),
+            Some("11111,\n22222")
+        );
+    }
+
+    #[test]
+    fn env_file_validation_is_isolated_from_process_env_and_supports_multiline_allowlist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("autobuddy.toml");
+        Config::default().save(&cfg_path).expect("save default");
+
+        let complete_env = dir.path().join("complete.env");
+        fs::write(
+            &complete_env,
+            "TELEGRAM_BOT_TOKEN=\"123:abc\"\nMASTER_PIN=\"secret-pin\"\nTELEGRAM_ALLOWED_CHAT_IDS=\"11111,\n22222\"\n",
+        )
+        .expect("write complete env");
+        let cfg = Config::load_with_env_file(&cfg_path, Some(&complete_env)).expect("load");
+        assert_eq!(cfg.telegram.effective_chat_ids(), vec![11111, 22222]);
+        assert!(cfg.validate(true).is_valid());
+
+        // Missing MASTER_PIN in env-file must fail full daemon validation, while passing outbound-only.
+        let outbound_env = dir.path().join("outbound.env");
+        fs::write(
+            &outbound_env,
+            "TELEGRAM_BOT_TOKEN=\"123:abc\"\nTELEGRAM_ALLOWED_CHAT_IDS=\"11111\"\n",
+        )
+        .expect("write outbound env");
+        let out_cfg = Config::load_with_env_file(&cfg_path, Some(&outbound_env)).expect("load");
+        assert!(!out_cfg.validate(true).is_valid());
+        assert!(out_cfg.validate_outbound_telegram().is_valid());
+    }
+
+    #[test]
+    fn mode_override_persists_without_modifying_operator_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("autobuddy.toml");
+        let raw_original =
+            "buddy_mode = \"normal\"\n[telegram]\nchat_id = 999\nallowed_chat_ids = [1001]\n";
+        fs::write(&cfg_path, raw_original).expect("write config");
+
+        let mode_path = default_mode_state_path(&cfg_path, None);
+        save_mode_override(&mode_path, BuddyMode::Silent).expect("save mode override");
+        assert_eq!(load_mode_override(&mode_path), Some(BuddyMode::Silent));
+
+        // Operator's autobuddy.toml stays byte-for-byte untouched!
+        assert_eq!(
+            fs::read_to_string(&cfg_path).expect("read config"),
+            raw_original
+        );
+
+        // Legacy chat_id stays primary destination even when allowed_chat_ids is also set.
+        let cfg = Config::load_with_env(&cfg_path, |_| None).expect("load");
+        assert_eq!(cfg.telegram.primary_chat_id(), Some(999));
     }
 
     #[test]

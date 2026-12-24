@@ -67,11 +67,14 @@ pub async fn run_watched_command(
     let started = Instant::now();
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // Put child into its own process group on Unix so timeout cleanup terminates all descendants.
+    // Put child into its own process group on Unix so timeout and interruption signals
+    // terminate all descendants cleanly. Piping stdin prevents POSIX SIGTTIN stops when
+    // the background process group reads interactive input.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -82,6 +85,32 @@ pub async fn run_watched_command(
     let tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(
         MAX_TAIL_LINES,
     )));
+
+    // Forward parent stdin into child stdin without putting blocking stdin reads onto
+    // Tokio's runtime pool (avoids blocking shutdown while keeping interactive TTY input
+    // working without POSIX SIGTTIN in the child process group).
+    let stdin_task = child.stdin.take().map(|mut child_stdin| {
+        let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut parent_stdin = std::io::stdin();
+            let mut buf = [0u8; STREAM_CHUNK_BYTES];
+            while let Ok(n) = parent_stdin.read(&mut buf) {
+                if n == 0 || stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(bytes) = stdin_rx.recv().await {
+                if child_stdin.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                let _ = child_stdin.flush().await;
+            }
+        })
+    });
 
     let stdout_task = child.stdout.take().map(|stdout| {
         let tail_clone = Arc::clone(&tail);
@@ -99,25 +128,46 @@ pub async fn run_watched_command(
         })
     });
 
-    let (exit_code, timed_out) = match timeout {
-        Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
-            Ok(status_res) => {
-                let status = status_res?;
-                (status.code().unwrap_or(1), false)
+    let (exit_code, timed_out, interrupted) = match timeout {
+        Some(limit) => {
+            let deadline = tokio::time::sleep(limit);
+            tokio::pin!(deadline);
+            tokio::select! {
+                status_res = child.wait() => {
+                    let status = status_res?;
+                    (status.code().unwrap_or(1), false, false)
+                }
+                () = &mut deadline => {
+                    terminate_process_tree(&mut child).await;
+                    (124, true, false)
+                }
+                sig_code = wait_interrupt_signal() => {
+                    terminate_process_tree(&mut child).await;
+                    (sig_code, false, true)
+                }
             }
-            Err(_) => {
-                terminate_process_tree(&mut child).await;
-                (124, true)
-            }
-        },
+        }
         None => {
-            let status = child.wait().await?;
-            (status.code().unwrap_or(1), false)
+            tokio::select! {
+                status_res = child.wait() => {
+                    let status = status_res?;
+                    (status.code().unwrap_or(1), false, false)
+                }
+                sig_code = wait_interrupt_signal() => {
+                    terminate_process_tree(&mut child).await;
+                    (sig_code, false, true)
+                }
+            }
         }
     };
 
-    join_stream_task(stdout_task, timed_out).await;
-    join_stream_task(stderr_task, timed_out).await;
+    if let Some(handle) = stdin_task {
+        handle.abort();
+    }
+
+    let bound_drain = timed_out || interrupted;
+    join_stream_task(stdout_task, bound_drain).await;
+    join_stream_task(stderr_task, bound_drain).await;
 
     let duration_secs = started.elapsed().as_secs();
     let log_tail = {
@@ -139,6 +189,30 @@ pub async fn run_watched_command(
         log_tail,
         hint,
     })
+}
+
+async fn wait_interrupt_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => 130,
+            _ = async {
+                if let Some(s) = sigterm.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => 143,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
 }
 
 async fn terminate_process_tree(child: &mut Child) {

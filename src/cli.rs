@@ -1,6 +1,9 @@
 use crate::alert::AlertEngine;
 use crate::auth::AuthGuard;
-use crate::config::{BuddyMode, Config, write_restricted_file};
+use crate::config::{
+    BuddyMode, Config, default_mode_state_path, load_mode_override, save_mode_override,
+    write_restricted_file,
+};
 use crate::event::{Event, ServiceKind, Severity};
 use crate::healer::{
     HealAdmission, HealOutcome, Healer, ServiceExecutor, default_state_path, execute_permit,
@@ -16,7 +19,7 @@ use crate::watchers::service::{
 use crate::watchers::syshealth::SysHealthWatcher;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -378,7 +381,7 @@ async fn handle_watch(
 
     let should_notify = notify && (result.exit_code != 0 || notify_on_success);
     if should_notify {
-        let report = config.validate(true);
+        let report = config.validate_outbound_telegram();
         if report.is_valid()
             && report.has_telegram_credentials
             && let Some(chat_id) = config.telegram.primary_chat_id()
@@ -442,6 +445,15 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
         .context("missing primary Telegram chat_id after validation")?;
     let allowed_chat_ids = current_config.telegram.effective_chat_ids();
 
+    let mut healer_cfg = current_config.healer.clone();
+    if healer_cfg.state_path.is_none() {
+        healer_cfg.state_path = Some(default_state_path(config_path));
+    }
+    let mode_state_path = default_mode_state_path(config_path, healer_cfg.state_path.as_deref());
+    if let Some(persisted_mode) = load_mode_override(&mode_state_path) {
+        current_config.buddy_mode = persisted_mode;
+    }
+
     let (tx, mut rx) = mpsc::channel::<Event>(128);
     let mut alert_engine =
         AlertEngine::new(current_config.thresholds.clone(), current_config.buddy_mode);
@@ -450,13 +462,9 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
         allowed_chat_ids,
         &current_config.telegram.master_pin,
     )));
-
-    let mut healer_cfg = current_config.healer.clone();
-    if healer_cfg.state_path.is_none() {
-        healer_cfg.state_path = Some(default_state_path(config_path));
-    }
     let healer = Arc::new(Mutex::new(Healer::new(healer_cfg)));
-    let pending_auto_retries: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let pending_auto_retries: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -589,8 +597,8 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                             }
                         };
 
-                        info!(mode = ?new_mode, "Persisting and applying buddy mode");
-                        match Config::persist_buddy_mode(config_path, new_mode) {
+                        info!(mode = ?new_mode, path = %mode_state_path.display(), "Persisting runtime buddy mode override");
+                        match save_mode_override(&mode_state_path, new_mode) {
                             Ok(()) => {
                                 alert_engine.set_mode(new_mode);
                                 current_config.buddy_mode = new_mode;
@@ -600,12 +608,26 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                                 ).await;
                             }
                             Err(err) => {
-                                error!(error = %err, "Failed to persist mode change; keeping previous mode");
+                                error!(error = %err, "Failed to persist mode override; keeping previous mode");
                                 let _ = bot.send_alert(
                                     &format!("Failed to persist mode change (previous mode kept): {err}"),
                                     Severity::Warning,
                                 ).await;
                             }
+                        }
+                    }
+                    Event::ServiceRecovered { ref name, kind } => {
+                        if kind == ServiceKind::SystemdUnit {
+                            let mut pending = pending_auto_retries.lock().await;
+                            if let Some(handle) = pending.remove(name) {
+                                handle.abort();
+                                info!(unit = %name, "Canceled deferred auto-heal timer after unit recovery");
+                            }
+                        }
+                        if let Some((msg, sev)) = alert_engine.process(&event)
+                            && let Err(err) = bot.send_alert(&msg, sev).await
+                        {
+                            error!(error = %err, "Failed to send Telegram alert");
                         }
                     }
                     Event::ServiceDown { ref name, kind, .. } => {
@@ -667,7 +689,7 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
 
 fn spawn_heal_task(
     healer: Arc<Mutex<Healer>>,
-    pending_auto_retries: Arc<Mutex<HashSet<String>>>,
+    pending_auto_retries: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     bot: TelegramBot,
     unit: String,
     automatic: bool,
@@ -755,20 +777,17 @@ fn spawn_heal_task(
         }
 
         if let Some(delay_secs) = retry_delay_secs {
-            let should_schedule = {
-                let mut pending = pending_auto_retries.lock().await;
-                pending.insert(unit.clone())
-            };
-            if should_schedule {
+            let mut pending = pending_auto_retries.lock().await;
+            if !pending.contains_key(&unit) {
                 let healer_retry = Arc::clone(&healer);
                 let pending_retry = Arc::clone(&pending_auto_retries);
                 let bot_retry = bot.clone();
                 let unit_retry = unit.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(delay_secs)).await;
                     {
-                        let mut pending = pending_retry.lock().await;
-                        pending.remove(&unit_retry);
+                        let mut map = pending_retry.lock().await;
+                        map.remove(&unit_retry);
                     }
                     if executor.is_unit_active(&unit_retry, check_timeout).await {
                         info!(unit = %unit_retry, "Deferred auto-heal skipped: unit already recovered");
@@ -782,6 +801,7 @@ fn spawn_heal_task(
                         spawn_heal_task(healer_retry, pending_retry, bot_retry, unit_retry, true);
                     }
                 });
+                pending.insert(unit.clone(), handle.abort_handle());
             }
         }
     });

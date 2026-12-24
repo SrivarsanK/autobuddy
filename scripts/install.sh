@@ -183,11 +183,40 @@ fi
 echo "Validating staged binary and configuration (pure data env-file parse, no shell eval)..."
 sudo "$STAGED_BIN" validate --config "$CONFIG_FILE" --env-file "$ENV_FILE" --require-telegram
 
-echo "Installing validated binary and systemd unit..."
-sudo install -m 0755 "$STAGED_BIN" "$INSTALL_BIN"
-sudo install -m 0644 "$STAGED_SERVICE" "$SERVICE_FILE"
-sudo systemctl daemon-reload
-sudo systemctl enable autobuddy
+echo "Installing validated binary and systemd unit with rollback protection..."
+BACKUP_DIR="${TMP_DIR}/backup"
+mkdir -p "$BACKUP_DIR"
+HAD_OLD_BIN=false
+HAD_OLD_UNIT=false
+if [[ -f "$INSTALL_BIN" ]]; then
+  cp -p "$INSTALL_BIN" "${BACKUP_DIR}/autobuddy"
+  HAD_OLD_BIN=true
+fi
+if [[ -f "$SERVICE_FILE" ]]; then
+  cp -p "$SERVICE_FILE" "${BACKUP_DIR}/autobuddy.service"
+  HAD_OLD_UNIT=true
+fi
+
+rollback_install() {
+  echo "Installation activation failed; rolling back previous binary and unit..." >&2
+  if [[ "$HAD_OLD_BIN" == "true" ]]; then
+    sudo install -m 0755 "${BACKUP_DIR}/autobuddy" "$INSTALL_BIN" || true
+  fi
+  if [[ "$HAD_OLD_UNIT" == "true" ]]; then
+    sudo install -m 0644 "${BACKUP_DIR}/autobuddy.service" "$SERVICE_FILE" || true
+  fi
+  sudo systemctl daemon-reload || true
+}
+
+if ! (
+  sudo install -m 0755 "$STAGED_BIN" "$INSTALL_BIN"
+  sudo install -m 0644 "$STAGED_SERVICE" "$SERVICE_FILE"
+  sudo systemctl daemon-reload
+  sudo systemctl enable autobuddy
+); then
+  rollback_install
+  exit 1
+fi
 
 echo "Installation complete."
 echo "Start daemon: sudo systemctl start autobuddy"

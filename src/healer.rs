@@ -559,11 +559,16 @@ mod tests {
         ));
         assert_eq!(mock.restart_calls.load(Ordering::SeqCst), 0);
 
-        // 2. Unwritable state path (pointing at an existing directory) rolls back attempt cleanly.
+        // 2. Construct healer while state path is absent (load succeeds cleanly), then obstruct
+        //    the path with a directory before calling heal_at to exercise post-write rollback.
         let unwritable_dir_path = dir.path().join("occupied-dir");
-        fs::create_dir(&unwritable_dir_path).expect("create dir");
-        let mut rollback_healer =
-            Healer::with_executor(test_healer_config(Some(unwritable_dir_path)), mock.clone());
+        let mut rollback_healer = Healer::with_executor(
+            test_healer_config(Some(unwritable_dir_path.clone())),
+            mock.clone(),
+        );
+        assert!(rollback_healer.state_load_error.is_none());
+
+        fs::create_dir(&unwritable_dir_path).expect("create blocking dir after init");
         assert!(matches!(
             rollback_healer.heal_at("nginx", 1000).await,
             HealOutcome::StatePersistFailed { .. }
@@ -573,5 +578,13 @@ mod tests {
             "failed state write must roll back in-memory attempt history"
         );
         assert_eq!(mock.restart_calls.load(Ordering::SeqCst), 0);
+
+        // Removing the obstruction allows a subsequent heal attempt to succeed cleanly.
+        fs::remove_dir(&unwritable_dir_path).expect("remove blocking dir");
+        assert_eq!(
+            rollback_healer.heal_at("nginx", 1000).await,
+            HealOutcome::RestartedVerified { attempt: 1 }
+        );
+        assert_eq!(mock.restart_calls.load(Ordering::SeqCst), 1);
     }
 }
