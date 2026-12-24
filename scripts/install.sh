@@ -198,25 +198,44 @@ if [[ -f "$SERVICE_FILE" ]]; then
 fi
 
 rollback_install() {
+  local rc=0
   echo "Installation activation failed; rolling back previous binary and unit..." >&2
   if [[ "$HAD_OLD_BIN" == "true" ]]; then
-    sudo install -m 0755 "${BACKUP_DIR}/autobuddy" "$INSTALL_BIN" || true
+    if ! sudo install -m 0755 "${BACKUP_DIR}/autobuddy" "$INSTALL_BIN"; then
+      echo "Error: failed to restore ${INSTALL_BIN}" >&2
+      rc=1
+    fi
+  else
+    sudo rm -f "$INSTALL_BIN" || rc=1
   fi
   if [[ "$HAD_OLD_UNIT" == "true" ]]; then
-    sudo install -m 0644 "${BACKUP_DIR}/autobuddy.service" "$SERVICE_FILE" || true
+    if ! sudo install -m 0644 "${BACKUP_DIR}/autobuddy.service" "$SERVICE_FILE"; then
+      echo "Error: failed to restore ${SERVICE_FILE}" >&2
+      rc=1
+    fi
+  else
+    sudo rm -f "$SERVICE_FILE" || rc=1
   fi
-  sudo systemctl daemon-reload || true
+  if ! sudo systemctl daemon-reload; then
+    echo "Error: failed to reload systemd during rollback" >&2
+    rc=1
+  fi
+  return "$rc"
 }
 
+trap 'rollback_install; cleanup; exit 130' INT TERM
+
 if ! (
-  sudo install -m 0755 "$STAGED_BIN" "$INSTALL_BIN"
-  sudo install -m 0644 "$STAGED_SERVICE" "$SERVICE_FILE"
-  sudo systemctl daemon-reload
-  sudo systemctl enable autobuddy
+  sudo install -m 0755 "$STAGED_BIN" "$INSTALL_BIN" \
+    && sudo install -m 0644 "$STAGED_SERVICE" "$SERVICE_FILE" \
+    && sudo systemctl daemon-reload \
+    && sudo systemctl enable autobuddy
 ); then
-  rollback_install
+  rollback_install || echo "Warning: rollback encountered errors; inspect ${INSTALL_BIN} and ${SERVICE_FILE}" >&2
   exit 1
 fi
+
+trap cleanup EXIT INT TERM
 
 echo "Installation complete."
 echo "Start daemon: sudo systemctl start autobuddy"

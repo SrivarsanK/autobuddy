@@ -1,6 +1,6 @@
 use crate::config::HttpProbeConfig;
 use crate::event::{Event, ServiceKind};
-use crate::healer::{ServiceExecutor, SystemctlExecutor, is_valid_unit_name};
+use crate::healer::{ServiceExecutor, SystemctlExecutor, UnitState, is_valid_unit_name};
 use crate::telemetry::TelemetryCollector;
 use crate::watchers::{Watcher, WatcherFuture};
 use std::collections::{HashMap, HashSet};
@@ -127,33 +127,43 @@ impl<E: ServiceExecutor + 'static> Watcher for ServiceWatcher<E> {
                 }
 
                 // 2. Systemd unit checks (async non-blocking `systemctl is-active --quiet`).
+                // Only confirmed `UnitState::Inactive` transitions emit ServiceDown; transient
+                // probe timeouts/errors (`UnitState::Unknown`) never authorize restarts.
                 for unit in &self.systemd_units {
                     if !is_valid_unit_name(unit) {
                         warn!(unit = %unit, "Skipping invalid systemd unit name");
                         continue;
                     }
-                    let active = self
-                        .executor
-                        .is_unit_active(unit, Duration::from_secs(5))
-                        .await;
-                    if !active {
-                        if down_units.insert(unit.clone()) {
-                            let event = Event::ServiceDown {
-                                name: unit.clone(),
-                                kind: ServiceKind::SystemdUnit,
-                                reason: "systemd unit inactive or failed".to_string(),
-                            };
-                            if tx.send(event).await.is_err() {
-                                return Ok(());
+                    match self.executor.unit_state(unit, Duration::from_secs(5)).await {
+                        UnitState::Inactive => {
+                            if down_units.insert(unit.clone()) {
+                                let event = Event::ServiceDown {
+                                    name: unit.clone(),
+                                    kind: ServiceKind::SystemdUnit,
+                                    reason: "systemd unit inactive or failed".to_string(),
+                                };
+                                if tx.send(event).await.is_err() {
+                                    return Ok(());
+                                }
                             }
                         }
-                    } else if down_units.remove(unit) {
-                        let event = Event::ServiceRecovered {
-                            name: unit.clone(),
-                            kind: ServiceKind::SystemdUnit,
-                        };
-                        if tx.send(event).await.is_err() {
-                            return Ok(());
+                        UnitState::Active => {
+                            if down_units.remove(unit) {
+                                let event = Event::ServiceRecovered {
+                                    name: unit.clone(),
+                                    kind: ServiceKind::SystemdUnit,
+                                };
+                                if tx.send(event).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        UnitState::Unknown(reason) => {
+                            warn!(
+                                unit = %unit,
+                                reason = %reason,
+                                "Unable to determine systemd unit state; skipping transition"
+                            );
                         }
                     }
                 }

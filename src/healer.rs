@@ -29,12 +29,19 @@ pub enum ExecOutcome {
     SpawnError(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitState {
+    Active,
+    Inactive,
+    Unknown(String),
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Abstraction over systemd operations so healing logic can be tested deterministically.
 pub trait ServiceExecutor: Send + Sync {
     fn restart_unit<'a>(&'a self, unit: &'a str, timeout: Duration) -> BoxFuture<'a, ExecOutcome>;
-    fn is_unit_active<'a>(&'a self, unit: &'a str, timeout: Duration) -> BoxFuture<'a, bool>;
+    fn unit_state<'a>(&'a self, unit: &'a str, timeout: Duration) -> BoxFuture<'a, UnitState>;
 }
 
 /// Real async systemd executor using `tokio::process::Command` with zero shell invocation.
@@ -60,16 +67,25 @@ impl ServiceExecutor for SystemctlExecutor {
         })
     }
 
-    fn is_unit_active<'a>(&'a self, unit: &'a str, timeout: Duration) -> BoxFuture<'a, bool> {
+    fn unit_state<'a>(&'a self, unit: &'a str, timeout: Duration) -> BoxFuture<'a, UnitState> {
         Box::pin(async move {
             let fut = Command::new("systemctl")
                 .args(["is-active", "--quiet", "--", unit])
                 .kill_on_drop(true)
                 .status();
-            matches!(
-                tokio::time::timeout(timeout, fut).await,
-                Ok(Ok(status)) if status.success()
-            )
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(Ok(status)) => match status.code() {
+                    Some(0) => UnitState::Active,
+                    // systemctl is-active returns 3 (inactive/failed) or 4 (unknown unit).
+                    Some(3) | Some(4) => UnitState::Inactive,
+                    other => UnitState::Unknown(format!("systemctl is-active exit code {other:?}")),
+                },
+                Ok(Err(err)) => UnitState::Unknown(format!("systemctl spawn error: {err}")),
+                Err(_) => UnitState::Unknown(format!(
+                    "systemctl is-active timed out after {}s",
+                    timeout.as_secs()
+                )),
+            }
         })
     }
 }
@@ -102,6 +118,7 @@ pub enum HealOutcome {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedHealerState {
     #[serde(default)]
     units: BTreeMap<String, UnitHistory>,
@@ -316,14 +333,13 @@ pub async fn execute_permit<E: ServiceExecutor>(executor: &E, permit: HealPermit
             if !permit.verify_delay.is_zero() {
                 tokio::time::sleep(permit.verify_delay).await;
             }
-            if executor.is_unit_active(&permit.unit, permit.timeout).await {
-                HealOutcome::RestartedVerified {
+            match executor.unit_state(&permit.unit, permit.timeout).await {
+                UnitState::Active => HealOutcome::RestartedVerified {
                     attempt: permit.attempt,
-                }
-            } else {
-                HealOutcome::RestartedUnstable {
+                },
+                UnitState::Inactive | UnitState::Unknown(_) => HealOutcome::RestartedUnstable {
                     attempt: permit.attempt,
-                }
+                },
             }
         }
         ExecOutcome::Failed { code, stderr } => {
@@ -433,9 +449,19 @@ mod tests {
             })
         }
 
-        fn is_unit_active<'a>(&'a self, _unit: &'a str, _timeout: Duration) -> BoxFuture<'a, bool> {
+        fn unit_state<'a>(
+            &'a self,
+            _unit: &'a str,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, UnitState> {
             let active = self.active_after.load(Ordering::SeqCst);
-            Box::pin(async move { active })
+            Box::pin(async move {
+                if active {
+                    UnitState::Active
+                } else {
+                    UnitState::Inactive
+                }
+            })
         }
     }
 

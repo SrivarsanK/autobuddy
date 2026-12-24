@@ -1,7 +1,7 @@
 use crate::alert::oracle_diagnose;
 use crate::config::Rules;
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,16 +65,23 @@ pub async fn run_watched_command(
     }
 
     let started = Instant::now();
+    let interactive_stdin = std::io::stdin().is_terminal();
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .stdin(Stdio::piped())
+        .stdin(if interactive_stdin {
+            Stdio::piped()
+        } else {
+            // Inherit non-terminal pipes/files so shared stdin is never eagerly consumed
+            // when the watched command does not read stdin.
+            Stdio::inherit()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     // Put child into its own process group on Unix so timeout and interruption signals
-    // terminate all descendants cleanly. Piping stdin prevents POSIX SIGTTIN stops when
-    // the background process group reads interactive input.
+    // terminate all descendants cleanly. Piping interactive TTY stdin prevents POSIX
+    // SIGTTIN stops in the background process group.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -82,35 +89,38 @@ pub async fn run_watched_command(
     }
 
     let mut child = cmd.spawn()?;
+    let child_pid = child.id();
     let tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(
         MAX_TAIL_LINES,
     )));
 
-    // Forward parent stdin into child stdin without putting blocking stdin reads onto
-    // Tokio's runtime pool (avoids blocking shutdown while keeping interactive TTY input
-    // working without POSIX SIGTTIN in the child process group).
-    let stdin_task = child.stdin.take().map(|mut child_stdin| {
-        let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut parent_stdin = std::io::stdin();
-            let mut buf = [0u8; STREAM_CHUNK_BYTES];
-            while let Ok(n) = parent_stdin.read(&mut buf) {
-                if n == 0 || stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                    break;
+    // Forward interactive TTY stdin only; non-terminal stdin is inherited directly.
+    let stdin_task = if interactive_stdin {
+        child.stdin.take().map(|mut child_stdin| {
+            let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut parent_stdin = std::io::stdin();
+                let mut buf = [0u8; STREAM_CHUNK_BYTES];
+                while let Ok(n) = parent_stdin.read(&mut buf) {
+                    if n == 0 || stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
-        tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            while let Some(bytes) = stdin_rx.recv().await {
-                if child_stdin.write_all(&bytes).await.is_err() {
-                    break;
+            });
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                while let Some(bytes) = stdin_rx.recv().await {
+                    if child_stdin.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                    let _ = child_stdin.flush().await;
                 }
-                let _ = child_stdin.flush().await;
-            }
+            })
         })
-    });
+    } else {
+        None
+    };
 
     let stdout_task = child.stdout.take().map(|stdout| {
         let tail_clone = Arc::clone(&tail);
@@ -128,9 +138,11 @@ pub async fn run_watched_command(
         })
     });
 
-    let (exit_code, timed_out, interrupted) = match timeout {
-        Some(limit) => {
-            let deadline = tokio::time::sleep(limit);
+    let deadline_at = timeout.map(|limit| tokio::time::Instant::now() + limit);
+
+    let (mut exit_code, mut timed_out, mut interrupted) = match deadline_at {
+        Some(until) => {
+            let deadline = tokio::time::sleep_until(until);
             tokio::pin!(deadline);
             tokio::select! {
                 status_res = child.wait() => {
@@ -138,11 +150,11 @@ pub async fn run_watched_command(
                     (status.code().unwrap_or(1), false, false)
                 }
                 () = &mut deadline => {
-                    terminate_process_tree(&mut child).await;
+                    terminate_process_tree(&mut child, child_pid).await;
                     (124, true, false)
                 }
                 sig_code = wait_interrupt_signal() => {
-                    terminate_process_tree(&mut child).await;
+                    terminate_process_tree(&mut child, child_pid).await;
                     (sig_code, false, true)
                 }
             }
@@ -154,7 +166,7 @@ pub async fn run_watched_command(
                     (status.code().unwrap_or(1), false, false)
                 }
                 sig_code = wait_interrupt_signal() => {
-                    terminate_process_tree(&mut child).await;
+                    terminate_process_tree(&mut child, child_pid).await;
                     (sig_code, false, true)
                 }
             }
@@ -165,9 +177,55 @@ pub async fn run_watched_command(
         handle.abort();
     }
 
-    let bound_drain = timed_out || interrupted;
-    join_stream_task(stdout_task, bound_drain).await;
-    join_stream_task(stderr_task, bound_drain).await;
+    // Keep timeout and interruption handling active while draining output pipes so a
+    // lingering descendant holding stdout/stderr open cannot hang past deadline or Ctrl-C.
+    let mut drain_tasks = (stdout_task, stderr_task);
+    if timed_out || interrupted {
+        join_stream_task(drain_tasks.0.take(), true).await;
+        join_stream_task(drain_tasks.1.take(), true).await;
+    } else {
+        let join_both = async {
+            if let Some(h) = drain_tasks.0.as_mut() {
+                let _ = h.await;
+            }
+            if let Some(h) = drain_tasks.1.as_mut() {
+                let _ = h.await;
+            }
+        };
+        match deadline_at {
+            Some(until) => {
+                let remaining = tokio::time::sleep_until(until);
+                tokio::pin!(remaining);
+                tokio::select! {
+                    () = join_both => {}
+                    () = &mut remaining => {
+                        terminate_pid_tree(child_pid).await;
+                        abort_stream_tasks(drain_tasks.0.take(), drain_tasks.1.take()).await;
+                        timed_out = true;
+                        exit_code = 124;
+                    }
+                    sig_code = wait_interrupt_signal() => {
+                        terminate_pid_tree(child_pid).await;
+                        abort_stream_tasks(drain_tasks.0.take(), drain_tasks.1.take()).await;
+                        interrupted = true;
+                        exit_code = sig_code;
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    () = join_both => {}
+                    sig_code = wait_interrupt_signal() => {
+                        terminate_pid_tree(child_pid).await;
+                        abort_stream_tasks(drain_tasks.0.take(), drain_tasks.1.take()).await;
+                        interrupted = true;
+                        exit_code = sig_code;
+                    }
+                }
+            }
+        }
+    }
+    let _ = interrupted;
 
     let duration_secs = started.elapsed().as_secs();
     let log_tail = {
@@ -215,8 +273,8 @@ async fn wait_interrupt_signal() -> i32 {
     }
 }
 
-async fn terminate_process_tree(child: &mut Child) {
-    if let Some(pid) = child.id() {
+async fn terminate_pid_tree(pid: Option<u32>) {
+    if let Some(pid) = pid {
         #[cfg(unix)]
         {
             let pgid_arg = format!("-{pid}");
@@ -245,9 +303,20 @@ async fn terminate_process_tree(child: &mut Child) {
             .await;
         }
     }
+}
 
+async fn terminate_process_tree(child: &mut Child, retained_pid: Option<u32>) {
+    terminate_pid_tree(child.id().or(retained_pid)).await;
     let _ = child.kill().await;
     let _ = tokio::time::timeout(TIMEOUT_DRAIN_DEADLINE, child.wait()).await;
+}
+
+async fn abort_stream_tasks(
+    stdout_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+) {
+    join_stream_task(stdout_task, true).await;
+    join_stream_task(stderr_task, true).await;
 }
 
 async fn join_stream_task(handle: Option<tokio::task::JoinHandle<()>>, timed_out: bool) {

@@ -52,7 +52,6 @@ pub fn parse_auth_line(line: &str) -> Option<Event> {
 /// of any size are detected cleanly without locking the file against rotation.
 pub struct LogTailer {
     path: PathBuf,
-    #[cfg(unix)]
     file: Option<File>,
     #[cfg(unix)]
     open_identity: Option<(u64, u64)>,
@@ -68,7 +67,6 @@ impl LogTailer {
     pub fn new(path: PathBuf, start_at_end: bool) -> Self {
         Self {
             path,
-            #[cfg(unix)]
             file: None,
             #[cfg(unix)]
             open_identity: None,
@@ -177,43 +175,105 @@ impl LogTailer {
         Ok(lines)
     }
 
-    /// Reads only newly appended complete lines on non-Unix platforms (reopens path each poll
-    /// so replaced files of any size are picked up immediately without holding a rename lock).
+    /// Reads only newly appended complete lines on non-Unix platforms. Retains the open
+    /// handle so records written to the old file before rename are drained first, then checks
+    /// the configured path's creation timestamp/length to detect replacements of any size.
     #[cfg(not(unix))]
     pub fn poll_new_lines(&mut self) -> std::io::Result<Vec<String>> {
         let mut lines = Vec::new();
-        let mut file = match File::open(&self.path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(lines),
-            Err(err) => return Err(err),
-        };
-        let meta = file.metadata()?;
-        let created = meta.created().ok();
-        let len = meta.len();
 
-        if !self.initialized {
-            self.initialized = true;
-            self.last_created = created;
-            if self.start_at_end {
-                self.offset = len;
-                return Ok(lines);
+        if self.file.is_none() {
+            match File::open(&self.path) {
+                Ok(mut f) => {
+                    let meta = f.metadata()?;
+                    self.last_created = meta.created().ok();
+                    if !self.initialized && self.start_at_end {
+                        self.offset = meta.len();
+                        f.seek(SeekFrom::Start(self.offset))?;
+                        self.initialized = true;
+                        self.file = Some(f);
+                        return Ok(lines);
+                    }
+                    self.initialized = true;
+                    self.offset = 0;
+                    self.pending.clear();
+                    self.file = Some(f);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(lines),
+                Err(err) => return Err(err),
             }
         }
 
-        let replaced_or_truncated = len < self.offset
-            || (self.last_created.is_some() && created.is_some() && self.last_created != created);
-        if replaced_or_truncated {
-            debug!(path = %self.path.display(), "Log replacement or truncation detected; resetting offset to 0");
+        // 1. Drain any newly appended bytes from the retained handle first (including records
+        //    written right before a rename/rotation).
+        if let Some(ref mut open_file) = self.file {
+            let handle_meta = open_file.metadata()?;
+            if handle_meta.len() < self.offset {
+                debug!(path = %self.path.display(), "Log file truncated in place; resetting offset to 0");
+                self.offset = 0;
+                self.pending.clear();
+                open_file.seek(SeekFrom::Start(0))?;
+            }
+            read_available_lines(open_file, &mut self.offset, &mut self.pending, &mut lines)?;
+        }
+
+        // 2. Check configured path metadata to detect replacement of any size.
+        let replaced = match std::fs::metadata(&self.path) {
+            Ok(path_meta) => {
+                let path_created = path_meta.created().ok();
+                path_meta.len() < self.offset
+                    || (self.last_created.is_some()
+                        && path_created.is_some()
+                        && self.last_created != path_created)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                if !lines.is_empty() {
+                    warn!(
+                        path = %self.path.display(),
+                        error = %err,
+                        "Metadata lookup failed after draining records; delivering collected lines"
+                    );
+                    return Ok(lines);
+                }
+                return Err(err);
+            }
+        };
+
+        if replaced {
+            debug!(path = %self.path.display(), "Log replacement detected; switching to replacement file at offset 0");
+            self.file = None;
             self.offset = 0;
             self.pending.clear();
-            self.last_created = created;
+            self.last_created = None;
+
+            match File::open(&self.path) {
+                Ok(mut fresh) => {
+                    let fresh_meta = fresh.metadata()?;
+                    self.last_created = fresh_meta.created().ok();
+                    read_available_lines(
+                        &mut fresh,
+                        &mut self.offset,
+                        &mut self.pending,
+                        &mut lines,
+                    )?;
+                    self.file = Some(fresh);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    if !lines.is_empty() {
+                        warn!(
+                            path = %self.path.display(),
+                            error = %err,
+                            "Failed opening replacement log after draining old records; delivering collected lines"
+                        );
+                        return Ok(lines);
+                    }
+                    return Err(err);
+                }
+            }
         }
 
-        if len == self.offset {
-            return Ok(lines);
-        }
-
-        read_available_lines(&mut file, &mut self.offset, &mut self.pending, &mut lines)?;
         Ok(lines)
     }
 }
@@ -458,19 +518,26 @@ mod tests {
         let mut tailer = LogTailer::new(path.clone(), true);
         assert!(tailer.poll_new_lines().expect("init").is_empty());
 
-        // Wait briefly so Windows file creation timestamp advances cleanly, then rotate to a larger file.
+        // Append an unread record to the old file, then rotate to a larger replacement file.
+        {
+            let mut old_file = OpenOptions::new().append(true).open(&path).expect("append");
+            writeln!(
+                old_file,
+                "Dec 24 00:00:01 h sshd[1]: Accepted password for win_pre_rot from 10.0.0.8"
+            )
+            .expect("write pre-rot");
+        }
         std::thread::sleep(Duration::from_millis(25));
         std::fs::rename(&path, &rotated_path).expect("rename");
         std::fs::write(
             &path,
-            "Dec 24 00:00:02 h sshd[2]: Accepted password for win_rot from 10.0.0.9\n",
+            "Dec 24 00:00:02 h sshd[2]: Accepted password for win_post_rot from 10.0.0.9\n",
         )
         .expect("write larger replacement");
 
         let read_lines = tailer.poll_new_lines().expect("poll after replacement");
-        assert!(
-            read_lines.iter().any(|l| l.contains("win_rot")),
-            "replacement file must be read even when larger than previous offset"
-        );
+        assert_eq!(read_lines.len(), 2);
+        assert!(read_lines[0].contains("win_pre_rot"));
+        assert!(read_lines[1].contains("win_post_rot"));
     }
 }

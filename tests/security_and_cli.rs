@@ -2,7 +2,7 @@ use autobuddy::alert::AlertEngine;
 use autobuddy::auth::{AuthGuard, PinVerdict};
 use autobuddy::config::{BuddyMode, Config, HealerConfig, HttpProbeConfig, Rules};
 use autobuddy::event::{Event, Severity};
-use autobuddy::healer::{BoxFuture, ExecOutcome, HealOutcome, Healer, ServiceExecutor};
+use autobuddy::healer::{BoxFuture, ExecOutcome, HealOutcome, Healer, ServiceExecutor, UnitState};
 use autobuddy::telemetry::TelemetryCollector;
 use autobuddy::watch_cmd::run_watched_command;
 use autobuddy::watchers::auth_log::{LogTailer, parse_auth_line};
@@ -42,9 +42,15 @@ impl ServiceExecutor for CountingExecutor {
         })
     }
 
-    fn is_unit_active<'a>(&'a self, _unit: &'a str, _timeout: Duration) -> BoxFuture<'a, bool> {
+    fn unit_state<'a>(&'a self, _unit: &'a str, _timeout: Duration) -> BoxFuture<'a, UnitState> {
         let stable = self.stable;
-        Box::pin(async move { stable })
+        Box::pin(async move {
+            if stable {
+                UnitState::Active
+            } else {
+                UnitState::Inactive
+            }
+        })
     }
 }
 

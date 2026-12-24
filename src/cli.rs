@@ -1,12 +1,13 @@
 use crate::alert::AlertEngine;
 use crate::auth::AuthGuard;
 use crate::config::{
-    BuddyMode, Config, default_mode_state_path, load_mode_override, save_mode_override,
+    BuddyMode, Config, load_mode_override, resolve_mode_state_path, save_mode_override,
     write_restricted_file,
 };
 use crate::event::{Event, ServiceKind, Severity};
 use crate::healer::{
-    HealAdmission, HealOutcome, Healer, ServiceExecutor, default_state_path, execute_permit,
+    HealAdmission, HealOutcome, Healer, ServiceExecutor, UnitState, default_state_path,
+    execute_permit,
 };
 use crate::telegram::{Command as BotCommand, TelegramBot};
 use crate::telemetry::collect_one_shot_snapshot;
@@ -19,7 +20,7 @@ use crate::watchers::service::{
 use crate::watchers::syshealth::SysHealthWatcher;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -270,11 +271,21 @@ async fn handle_status(
     strict: bool,
     run_network_probes: bool,
 ) -> anyhow::Result<i32> {
-    let config = if config_path.exists() {
+    let mut config = if config_path.exists() {
         Config::load(config_path)?
     } else {
         Config::default()
     };
+    let effective_healer_state = config
+        .healer
+        .state_path
+        .clone()
+        .unwrap_or_else(|| default_state_path(config_path));
+    if let Ok(mode_path) = resolve_mode_state_path(config_path, Some(&effective_healer_state))
+        && let Some(persisted_mode) = load_mode_override(&mode_path)
+    {
+        config.buddy_mode = persisted_mode;
+    }
 
     let mounts = config.watchers.disk_mounts.clone();
     let procs = config.watchers.critical_processes.clone();
@@ -360,7 +371,7 @@ async fn handle_watch(
     let config = if config_path.exists() {
         Config::load(config_path)?
     } else {
-        Config::default()
+        Config::default_with_env()
     };
 
     let timeout = timeout_secs.map(Duration::from_secs);
@@ -449,7 +460,7 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     if healer_cfg.state_path.is_none() {
         healer_cfg.state_path = Some(default_state_path(config_path));
     }
-    let mode_state_path = default_mode_state_path(config_path, healer_cfg.state_path.as_deref());
+    let mode_state_path = resolve_mode_state_path(config_path, healer_cfg.state_path.as_deref())?;
     if let Some(persisted_mode) = load_mode_override(&mode_state_path) {
         current_config.buddy_mode = persisted_mode;
     }
@@ -465,6 +476,10 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     let healer = Arc::new(Mutex::new(Healer::new(healer_cfg)));
     let pending_auto_retries: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let outage_generations: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut failed_alerts: VecDeque<(String, Severity)> = VecDeque::with_capacity(32);
+    let mut alert_retry_ticker = tokio::time::interval(Duration::from_secs(30));
+    alert_retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -618,6 +633,11 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                     }
                     Event::ServiceRecovered { ref name, kind } => {
                         if kind == ServiceKind::SystemdUnit {
+                            {
+                                let mut gens = outage_generations.lock().await;
+                                let entry = gens.entry(name.clone()).or_insert(0);
+                                *entry = entry.saturating_add(1);
+                            }
                             let mut pending = pending_auto_retries.lock().await;
                             if let Some(handle) = pending.remove(name) {
                                 handle.abort();
@@ -627,7 +647,8 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                         if let Some((msg, sev)) = alert_engine.process(&event)
                             && let Err(err) = bot.send_alert(&msg, sev).await
                         {
-                            error!(error = %err, "Failed to send Telegram alert");
+                            error!(error = %err, "Failed to send Telegram alert; queued for retry");
+                            enqueue_failed_alert(&mut failed_alerts, msg, sev);
                         }
                     }
                     Event::ServiceDown { ref name, kind, .. } => {
@@ -639,12 +660,20 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                         };
 
                         if should_auto_heal {
+                            let generation = {
+                                let mut gens = outage_generations.lock().await;
+                                let entry = gens.entry(name.clone()).or_insert(0);
+                                *entry = entry.saturating_add(1);
+                                *entry
+                            };
                             spawn_heal_task(
                                 Arc::clone(&healer),
                                 Arc::clone(&pending_auto_retries),
+                                Arc::clone(&outage_generations),
                                 bot.clone(),
                                 name.clone(),
                                 true,
+                                Some(generation),
                             );
                         } else if let Some((msg, sev)) = alert_engine.process(&event) {
                             let guidance = if kind == ServiceKind::SystemdUnit {
@@ -653,7 +682,8 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                                 msg
                             };
                             if let Err(err) = bot.send_alert(&guidance, sev).await {
-                                error!(error = %err, "Failed to send Telegram alert");
+                                error!(error = %err, "Failed to send Telegram alert; queued for retry");
+                                enqueue_failed_alert(&mut failed_alerts, guidance, sev);
                             }
                         }
                     }
@@ -661,16 +691,32 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                         spawn_heal_task(
                             Arc::clone(&healer),
                             Arc::clone(&pending_auto_retries),
+                            Arc::clone(&outage_generations),
                             bot.clone(),
                             name,
                             false,
+                            None,
                         );
                     }
                     other => {
                         if let Some((msg, sev)) = alert_engine.process(&other)
                             && let Err(err) = bot.send_alert(&msg, sev).await
                         {
-                            error!(error = %err, "Failed to send Telegram alert");
+                            error!(error = %err, "Failed to send Telegram alert; queued for retry");
+                            enqueue_failed_alert(&mut failed_alerts, msg, sev);
+                        }
+                    }
+                }
+            }
+            _ = alert_retry_ticker.tick(), if !failed_alerts.is_empty() => {
+                while let Some((msg, sev)) = failed_alerts.front().cloned() {
+                    match bot.send_alert(&msg, sev).await {
+                        Ok(()) => {
+                            failed_alerts.pop_front();
+                        }
+                        Err(err) => {
+                            warn!(error = %err, pending = failed_alerts.len(), "Retry Telegram delivery still failing");
+                            break;
                         }
                     }
                 }
@@ -687,12 +733,22 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+fn enqueue_failed_alert(queue: &mut VecDeque<(String, Severity)>, msg: String, sev: Severity) {
+    const MAX_RETRY_QUEUE: usize = 32;
+    if queue.len() >= MAX_RETRY_QUEUE {
+        queue.pop_front();
+    }
+    queue.push_back((msg, sev));
+}
+
 fn spawn_heal_task(
     healer: Arc<Mutex<Healer>>,
     pending_auto_retries: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    outage_generations: Arc<Mutex<HashMap<String, u64>>>,
     bot: TelegramBot,
     unit: String,
     automatic: bool,
+    expected_generation: Option<u64>,
 ) {
     tokio::spawn(async move {
         let label = if automatic {
@@ -700,6 +756,13 @@ fn spawn_heal_task(
         } else {
             "Manual heal"
         };
+        if let Some(expected_gen) = expected_generation {
+            let current_gen = outage_generations.lock().await.get(&unit).copied();
+            if current_gen != Some(expected_gen) {
+                info!(unit = %unit, "Skipping stale auto-heal task after newer state transition");
+                return;
+            }
+        }
         let (admission, executor, check_timeout) = {
             let mut guard = healer.lock().await;
             (
@@ -777,10 +840,17 @@ fn spawn_heal_task(
         }
 
         if let Some(delay_secs) = retry_delay_secs {
+            if let Some(expected_gen) = expected_generation {
+                let current_gen = outage_generations.lock().await.get(&unit).copied();
+                if current_gen != Some(expected_gen) {
+                    return;
+                }
+            }
             let mut pending = pending_auto_retries.lock().await;
             if !pending.contains_key(&unit) {
                 let healer_retry = Arc::clone(&healer);
                 let pending_retry = Arc::clone(&pending_auto_retries);
+                let gens_retry = Arc::clone(&outage_generations);
                 let bot_retry = bot.clone();
                 let unit_retry = unit.clone();
                 let handle = tokio::spawn(async move {
@@ -789,16 +859,38 @@ fn spawn_heal_task(
                         let mut map = pending_retry.lock().await;
                         map.remove(&unit_retry);
                     }
-                    if executor.is_unit_active(&unit_retry, check_timeout).await {
-                        info!(unit = %unit_retry, "Deferred auto-heal skipped: unit already recovered");
-                        return;
+                    if let Some(expected_gen) = expected_generation {
+                        let current_gen = gens_retry.lock().await.get(&unit_retry).copied();
+                        if current_gen != Some(expected_gen) {
+                            info!(unit = %unit_retry, "Deferred auto-heal skipped: outage generation changed");
+                            return;
+                        }
+                    }
+                    match executor.unit_state(&unit_retry, check_timeout).await {
+                        UnitState::Inactive => {}
+                        UnitState::Active => {
+                            info!(unit = %unit_retry, "Deferred auto-heal skipped: unit already active");
+                            return;
+                        }
+                        UnitState::Unknown(reason) => {
+                            warn!(unit = %unit_retry, reason = %reason, "Deferred auto-heal skipped: unit state unknown");
+                            return;
+                        }
                     }
                     let still_allowed = {
                         let guard = healer_retry.lock().await;
                         guard.auto_heal_enabled() && guard.is_unit_allowed(&unit_retry)
                     };
                     if still_allowed {
-                        spawn_heal_task(healer_retry, pending_retry, bot_retry, unit_retry, true);
+                        spawn_heal_task(
+                            healer_retry,
+                            pending_retry,
+                            gens_retry,
+                            bot_retry,
+                            unit_retry,
+                            true,
+                            expected_generation,
+                        );
                     }
                 });
                 pending.insert(unit.clone(), handle.abort_handle());

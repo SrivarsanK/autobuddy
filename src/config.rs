@@ -355,6 +355,21 @@ impl ValidationReport {
 }
 
 impl Config {
+    /// Builds a default configuration overlaid with environment variables (used when
+    /// running commands like `autobuddy watch --notify` without a TOML file on disk).
+    pub fn default_with_env() -> Self {
+        Self::default_with_env_fn(|key| std::env::var(key).ok())
+    }
+
+    pub fn default_with_env_fn<F>(env_fn: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut config = Self::default();
+        apply_env_overlay(&mut config, env_fn);
+        config
+    }
+
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
         Self::load_with_env(path, |key| std::env::var(key).ok())
     }
@@ -423,23 +438,7 @@ impl Config {
         }
 
         // Overlay secrets and environment-only chat allowlist without mutating file-backed grants.
-        if let Some(token) = env_fn("TELEGRAM_BOT_TOKEN").filter(|s| !s.trim().is_empty()) {
-            config.telegram.bot_token = token.trim().to_string();
-        }
-        if let Some(pin) = env_fn("MASTER_PIN").filter(|s| !s.trim().is_empty()) {
-            config.telegram.master_pin = pin.trim().to_string();
-        }
-        if let Some(raw_ids) = env_fn("TELEGRAM_ALLOWED_CHAT_IDS") {
-            for part in raw_ids.split(',') {
-                let trimmed = part.trim();
-                if let Ok(id) = trimmed.parse::<i64>()
-                    && id != 0
-                    && !config.telegram.env_allowed_chat_ids.contains(&id)
-                {
-                    config.telegram.env_allowed_chat_ids.push(id);
-                }
-            }
-        }
+        apply_env_overlay(&mut config, env_fn);
 
         // Honor legacy v0.1 watcher flags ONLY when their v1.0 replacements were omitted.
         if !has_healer_auto_heal && let Some(legacy_auto_heal) = config.watchers.auto_heal {
@@ -713,20 +712,108 @@ pub fn validate_http_url(raw: &str) -> Result<(), String> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ModeOverrideState {
     buddy_mode: BuddyMode,
 }
 
-/// Computes the daemon-owned runtime mode override file path so `/mode` never overwrites
-/// the operator-owned `autobuddy.toml` (eliminating allowlist edit races and preserving
-/// legacy v0.1 rollback compatibility).
-pub fn default_mode_state_path(config_path: &Path, healer_state_path: Option<&Path>) -> PathBuf {
+fn apply_env_overlay<F>(config: &mut Config, env_fn: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(token) = env_fn("TELEGRAM_BOT_TOKEN").filter(|s| !s.trim().is_empty()) {
+        config.telegram.bot_token = token.trim().to_string();
+    }
+    if let Some(pin) = env_fn("MASTER_PIN").filter(|s| !s.trim().is_empty()) {
+        config.telegram.master_pin = pin.trim().to_string();
+    }
+    if let Some(raw_ids) = env_fn("TELEGRAM_ALLOWED_CHAT_IDS") {
+        for part in raw_ids.split(',') {
+            let trimmed = part.trim();
+            if let Ok(id) = trimmed.parse::<i64>()
+                && id != 0
+                && !config.telegram.env_allowed_chat_ids.contains(&id)
+            {
+                config.telegram.env_allowed_chat_ids.push(id);
+            }
+        }
+    }
+}
+
+fn normalized_path_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+        }
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    match path.file_name() {
+        Some(name) => parent.join(name),
+        None => parent,
+    }
+}
+
+fn paths_alias(a: &Path, b: &Path) -> bool {
+    let ka = normalized_path_key(a);
+    let kb = normalized_path_key(b);
+    #[cfg(windows)]
+    {
+        ka.to_string_lossy()
+            .eq_ignore_ascii_case(&kb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        ka == kb
+    }
+}
+
+/// Computes a daemon-owned runtime mode override file path guaranteed to be distinct from
+/// both `config_path` and `healer_state_path`, so `/mode` never overwrites operator-owned
+/// configuration or healer circuit-breaker state.
+pub fn resolve_mode_state_path(
+    config_path: &Path,
+    healer_state_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
     let base_dir = healer_state_path
         .and_then(|p| p.parent())
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| config_path.parent().filter(|p| !p.as_os_str().is_empty()))
         .unwrap_or_else(|| Path::new("."));
-    base_dir.join("autobuddy.mode.toml")
+
+    for candidate_name in [
+        "autobuddy.mode.toml",
+        "autobuddy.runtime-mode.toml",
+        ".autobuddy-mode-override.toml",
+    ] {
+        let candidate = base_dir.join(candidate_name);
+        let aliases_config = paths_alias(&candidate, config_path);
+        let aliases_healer = healer_state_path.is_some_and(|hp| paths_alias(&candidate, hp));
+        if !aliases_config && !aliases_healer {
+            return Ok(candidate);
+        }
+    }
+
+    Err(ConfigError::Write {
+        path: base_dir.join("autobuddy.mode.toml"),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "mode state path aliases config or healer state path",
+        ),
+    })
+}
+
+/// Backwards-compatible convenience wrapper returning a guaranteed non-aliasing path.
+pub fn default_mode_state_path(config_path: &Path, healer_state_path: Option<&Path>) -> PathBuf {
+    resolve_mode_state_path(config_path, healer_state_path).unwrap_or_else(|_| {
+        let parent = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        parent.join(".autobuddy-mode-override.toml")
+    })
 }
 
 /// Loads a previously persisted runtime `buddy_mode` override, if present and valid.
@@ -1167,6 +1254,27 @@ auto_heal = false
         // Legacy chat_id stays primary destination even when allowed_chat_ids is also set.
         let cfg = Config::load_with_env(&cfg_path, |_| None).expect("load");
         assert_eq!(cfg.telegram.primary_chat_id(), Some(999));
+
+        // Even when config or healer state is named `autobuddy.mode.toml`, mode path stays distinct.
+        let colliding_cfg = dir.path().join("autobuddy.mode.toml");
+        let resolved_vs_cfg =
+            resolve_mode_state_path(&colliding_cfg, None).expect("resolve distinct vs cfg");
+        assert!(!paths_alias(&resolved_vs_cfg, &colliding_cfg));
+
+        let resolved_vs_healer = resolve_mode_state_path(&cfg_path, Some(&colliding_cfg))
+            .expect("resolve distinct vs healer");
+        assert!(!paths_alias(&resolved_vs_healer, &colliding_cfg));
+        assert!(!paths_alias(&resolved_vs_healer, &cfg_path));
+    }
+
+    #[test]
+    fn default_with_env_enables_no_config_outbound_notifications() {
+        let mut env = HashMap::new();
+        env.insert("TELEGRAM_BOT_TOKEN", "123:tok");
+        env.insert("TELEGRAM_ALLOWED_CHAT_IDS", "4444");
+        let cfg = Config::default_with_env_fn(|k| env.get(k).map(|v| (*v).to_string()));
+        assert!(cfg.validate_outbound_telegram().is_valid());
+        assert_eq!(cfg.telegram.primary_chat_id(), Some(4444));
     }
 
     #[test]
