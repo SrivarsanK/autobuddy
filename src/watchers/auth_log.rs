@@ -1,9 +1,10 @@
 use crate::event::{AuthOutcome, Event};
 use crate::watchers::{Watcher, WatcherFuture};
 use regex::Regex;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -17,6 +18,9 @@ const MAX_BYTES_PER_POLL: usize = 256 * 1024;
 /// Bounded prefix window verified on each poll to detect copytruncate+regrowth without
 /// rereading the entire log (syslog/auth.log entries carry timestamps inside the first 512 bytes).
 const CHECKPOINT_BYTES: usize = 512;
+/// Maximum number of rotated replacement handles retained simultaneously while an older
+/// file finishes draining bounded batches, preventing FD exhaustion under rotation storms.
+const MAX_QUEUED_ROTATIONS: usize = 8;
 
 static SSH_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -52,8 +56,8 @@ pub fn parse_auth_line(line: &str) -> Option<Event> {
 /// Bounded batch returned by [`LogTailer::poll_batch`].
 pub(crate) struct PollBatch {
     pub lines: Vec<String>,
-    /// True when the per-poll byte budget (`MAX_BYTES_PER_POLL`) was reached before EOF so
-    /// the caller can deliver `lines` through backpressured channels and immediately continue.
+    /// True when unread bytes or queued rotated files remain so the caller can deliver
+    /// `lines` through backpressured channels and immediately continue draining.
     pub has_more: bool,
 }
 
@@ -67,56 +71,137 @@ impl PollBatch {
 }
 
 enum DrainOutcome {
-    /// Reached EOF on the retained handle with `remaining_budget` bytes left in this poll.
+    /// Reached EOF on the front handle with `remaining_budget` bytes left in this poll.
     Eof { remaining_budget: usize },
     /// Exhausted `MAX_BYTES_PER_POLL` before EOF; deliver collected lines and poll again.
     BudgetExhausted,
     /// Encountered an I/O read error after already collecting at least one complete line.
     PartialError,
+    /// Two consecutive mid-drain rewrites occurred; offset reset cleanly to 0 for next poll.
+    RetryNextPoll,
 }
 
-/// Non-destructive, rotation-aware file tailer that buffers incomplete lines across polls.
-/// On Unix, retains an open handle and `(dev, ino)` identity so pre-rotation records are
-/// drained before switching to a replacement file. On non-Unix platforms, keeps the open
-/// handle to drain pre-rotation records and compares creation timestamp, length, and
-/// immutable prefix/tail samples against the configured path to detect replacements of any size.
-///
-/// Prefix checkpoint invariant: whenever `file.is_some()`, `prefix_checkpoint` holds the exact
-/// bytes `[0 .. min(offset, CHECKPOINT_BYTES)]` previously observed on the open handle. New
-/// bytes are appended to `prefix_checkpoint` only inline as they are consumed from `offset ==
-/// prefix_checkpoint.len()`, never by re-seeking to byte 0 after draining.
-pub struct LogTailer {
-    path: PathBuf,
-    file: Option<File>,
+struct TrackedFile {
     #[cfg(unix)]
-    open_identity: Option<(u64, u64)>,
+    file: File,
+    #[cfg(unix)]
+    identity: (u64, u64),
     #[cfg(not(unix))]
-    last_created: Option<std::time::SystemTime>,
+    handle: same_file::Handle,
     offset: u64,
     pending: Vec<u8>,
     prefix_checkpoint: Vec<u8>,
+}
+
+impl TrackedFile {
+    #[cfg(unix)]
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let identity = file_identity(&file.metadata()?);
+        Ok(Self {
+            file,
+            identity,
+            offset: 0,
+            pending: Vec::new(),
+            prefix_checkpoint: Vec::new(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let handle = same_file::Handle::from_file(file)?;
+        Ok(Self {
+            handle,
+            offset: 0,
+            pending: Vec::new(),
+            prefix_checkpoint: Vec::new(),
+        })
+    }
+
+    fn file_mut(&mut self) -> &mut File {
+        #[cfg(unix)]
+        {
+            &mut self.file
+        }
+        #[cfg(not(unix))]
+        {
+            self.handle.as_file_mut()
+        }
+    }
+
+    fn reset_to_start(&mut self) -> std::io::Result<()> {
+        self.offset = 0;
+        self.pending.clear();
+        self.prefix_checkpoint.clear();
+        self.file_mut().seek(SeekFrom::Start(0))?;
+        Ok(())
+    }
+
+    fn is_rewritten(&mut self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        let file = &mut self.file;
+        #[cfg(not(unix))]
+        let file = self.handle.as_file_mut();
+
+        if file.metadata()?.len() < self.offset {
+            return Ok(true);
+        }
+        checkpoint_mismatch(file, &self.prefix_checkpoint, self.offset)
+    }
+
+    fn read_lines(
+        &mut self,
+        out_lines: &mut Vec<String>,
+        max_bytes: usize,
+    ) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        let file = &mut self.file;
+        #[cfg(not(unix))]
+        let file = self.handle.as_file_mut();
+
+        read_available_lines(
+            file,
+            &mut self.offset,
+            &mut self.pending,
+            &mut self.prefix_checkpoint,
+            out_lines,
+            max_bytes,
+        )
+    }
+}
+
+/// Non-destructive, rotation-aware file tailer that buffers incomplete lines across polls.
+/// Retains a bounded FIFO queue of open handles identified by kernel file identity
+/// (`(dev, ino)` on Unix, volume serial + file index via `same-file` on non-Unix) so
+/// pre-rotation records are drained in order and replacement handles are retained before
+/// returning bounded batches even if the path rotates again during channel backpressure.
+///
+/// Prefix checkpoint invariant: for every tracked handle, `prefix_checkpoint` holds the exact
+/// bytes `[0 .. min(offset, CHECKPOINT_BYTES)]` observed on that file generation. New bytes
+/// are appended inline as they are consumed from `offset == prefix_checkpoint.len()`, never
+/// by re-seeking to byte 0, and each drained batch is verified against `prefix_checkpoint`
+/// before publication so mid-drain copytruncate+regrowth never emits duplicate records.
+pub struct LogTailer {
+    path: PathBuf,
+    handles: VecDeque<TrackedFile>,
     initialized: bool,
     start_at_end: bool,
     warned_read_error: bool,
     warned_probe_error: bool,
+    warned_queue_full: bool,
 }
 
 impl LogTailer {
     pub fn new(path: PathBuf, start_at_end: bool) -> Self {
         Self {
             path,
-            file: None,
-            #[cfg(unix)]
-            open_identity: None,
-            #[cfg(not(unix))]
-            last_created: None,
-            offset: 0,
-            pending: Vec::new(),
-            prefix_checkpoint: Vec::new(),
+            handles: VecDeque::new(),
             initialized: false,
             start_at_end,
             warned_read_error: false,
             warned_probe_error: false,
+            warned_queue_full: false,
         }
     }
 
@@ -126,430 +211,290 @@ impl LogTailer {
         self.poll_batch().map(|batch| batch.lines)
     }
 
-    fn drain_open_handle(
+    /// Reads newly appended complete lines up to `MAX_BYTES_PER_POLL` bytes and reports
+    /// whether additional unread bytes or queued rotated files remain.
+    pub(crate) fn poll_batch(&mut self) -> std::io::Result<PollBatch> {
+        self.poll_batch_with_hook(|| {})
+    }
+
+    fn poll_batch_with_hook<F: FnMut()>(
+        &mut self,
+        mut after_precheck: F,
+    ) -> std::io::Result<PollBatch> {
+        let mut lines = Vec::new();
+
+        if self.handles.is_empty() {
+            match TrackedFile::open(&self.path) {
+                Ok(mut tracked) => {
+                    if !self.initialized && self.start_at_end {
+                        let (offset, checkpoint) = init_start_at_end(tracked.file_mut())?;
+                        tracked.offset = offset;
+                        tracked.prefix_checkpoint = checkpoint;
+                        self.initialized = true;
+                        self.handles.push_back(tracked);
+                        return Ok(PollBatch::empty());
+                    }
+                    self.initialized = true;
+                    self.handles.push_back(tracked);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(PollBatch::empty());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let mut remaining_budget = MAX_BYTES_PER_POLL;
+        let mut rotations_popped = 0usize;
+        let mut hook_used = false;
+
+        loop {
+            let drain_result = if !hook_used {
+                hook_used = true;
+                self.drain_front_with_hook(&mut lines, remaining_budget, &mut after_precheck)
+            } else {
+                self.drain_front_with_hook(&mut lines, remaining_budget, || {})
+            };
+
+            match drain_result {
+                Ok(DrainOutcome::BudgetExhausted) => {
+                    // Retain any replacement file at `self.path` BEFORE returning the bounded
+                    // batch so a subsequent rotation during channel backpressure cannot orphan it.
+                    if let Err(err) = self.probe_and_enqueue_replacement() {
+                        log_partial_error(
+                            &mut self.warned_probe_error,
+                            &self.path,
+                            &err,
+                            "Replacement probe failed after bounded batch; delivering collected lines",
+                        );
+                    }
+                    return Ok(PollBatch {
+                        lines,
+                        has_more: true,
+                    });
+                }
+                Ok(DrainOutcome::PartialError) | Ok(DrainOutcome::RetryNextPoll) => {
+                    return Ok(PollBatch {
+                        lines,
+                        has_more: false,
+                    });
+                }
+                Ok(DrainOutcome::Eof {
+                    remaining_budget: next_budget,
+                }) => {
+                    remaining_budget = next_budget;
+                    let was_superseded = self.handles.len() > 1;
+
+                    if let Err(err) = self.probe_and_enqueue_replacement() {
+                        if was_superseded {
+                            self.handles.pop_front();
+                        }
+                        if !lines.is_empty() {
+                            log_partial_error(
+                                &mut self.warned_probe_error,
+                                &self.path,
+                                &err,
+                                "Replacement probe failed after draining records; delivering collected lines",
+                            );
+                            return Ok(PollBatch {
+                                lines,
+                                has_more: was_superseded,
+                            });
+                        }
+                        return Err(err);
+                    }
+
+                    if self.handles.len() <= 1 {
+                        return Ok(PollBatch {
+                            lines,
+                            has_more: false,
+                        });
+                    }
+
+                    if !was_superseded {
+                        // A replacement file was just detected after our EOF read on the old
+                        // handle. Perform one final drain pass on the old handle before retiring
+                        // it so tail records appended between EOF and rotation are captured.
+                        if remaining_budget == 0 {
+                            return Ok(PollBatch {
+                                lines,
+                                has_more: true,
+                            });
+                        }
+                        continue;
+                    }
+
+                    // The front handle reached EOF AFTER a replacement handle was already queued.
+                    // Retire it and continue draining the next handle with the remaining budget.
+                    self.handles.pop_front();
+                    rotations_popped += 1;
+                    if remaining_budget == 0 || rotations_popped >= MAX_QUEUED_ROTATIONS {
+                        return Ok(PollBatch {
+                            lines,
+                            has_more: true,
+                        });
+                    }
+                }
+                Err(err) => {
+                    if !lines.is_empty() {
+                        log_partial_error(
+                            &mut self.warned_read_error,
+                            &self.path,
+                            &err,
+                            "Read error after draining prior records; delivering collected lines",
+                        );
+                        return Ok(PollBatch {
+                            lines,
+                            has_more: false,
+                        });
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn drain_front_with_hook<F: FnMut()>(
         &mut self,
         lines: &mut Vec<String>,
         budget: usize,
+        mut after_precheck: F,
     ) -> std::io::Result<DrainOutcome> {
-        let Some(ref mut open_file) = self.file else {
+        let Some(front) = self.handles.front_mut() else {
             return Ok(DrainOutcome::Eof {
                 remaining_budget: budget,
             });
         };
 
-        let handle_meta = open_file.metadata()?;
-        let rewritten = handle_meta.len() < self.offset
-            || checkpoint_mismatch(open_file, &self.prefix_checkpoint, self.offset)?;
-        if rewritten {
-            debug!(
-                path = %self.path.display(),
-                "Log file truncated or rewritten in place; resetting offset to 0"
-            );
-            self.offset = 0;
-            self.pending.clear();
-            self.prefix_checkpoint.clear();
-            open_file.seek(SeekFrom::Start(0))?;
-        }
-
-        let before_offset = self.offset;
-        match read_available_lines(
-            open_file,
-            &mut self.offset,
-            &mut self.pending,
-            &mut self.prefix_checkpoint,
-            lines,
-            budget,
-        ) {
-            Ok(drained_to_eof) => {
-                self.warned_read_error = false;
-                if !drained_to_eof {
-                    return Ok(DrainOutcome::BudgetExhausted);
-                }
-                let consumed = self.offset.saturating_sub(before_offset) as usize;
-                Ok(DrainOutcome::Eof {
-                    remaining_budget: budget.saturating_sub(consumed),
-                })
+        for attempt in 0..2 {
+            if front.is_rewritten()? {
+                debug!(
+                    path = %self.path.display(),
+                    "Log file truncated or rewritten in place; resetting offset to 0"
+                );
+                front.reset_to_start()?;
             }
-            Err(err) => {
-                if !lines.is_empty() {
-                    log_partial_error(
-                        &mut self.warned_read_error,
-                        &self.path,
-                        &err,
-                        "Read error after draining records from retained handle; delivering collected lines",
-                    );
-                    return Ok(DrainOutcome::PartialError);
-                }
-                Err(err)
-            }
-        }
-    }
 
-    fn finish_replacement_open(
-        &mut self,
-        mut fresh: File,
-        lines: &mut Vec<String>,
-        budget: usize,
-    ) -> std::io::Result<PollBatch> {
-        if budget == 0 {
-            self.warned_probe_error = false;
-            self.file = Some(fresh);
-            return Ok(PollBatch {
-                lines: std::mem::take(lines),
-                has_more: true,
-            });
-        }
-
-        match read_available_lines(
-            &mut fresh,
-            &mut self.offset,
-            &mut self.pending,
-            &mut self.prefix_checkpoint,
-            lines,
-            budget,
-        ) {
-            Ok(fresh_eof) => {
-                self.warned_probe_error = false;
-                self.warned_read_error = false;
-                self.file = Some(fresh);
-                Ok(PollBatch {
-                    lines: std::mem::take(lines),
-                    has_more: !fresh_eof,
-                })
+            if attempt == 0 {
+                after_precheck();
             }
-            Err(err) => {
-                self.file = Some(fresh);
-                if !lines.is_empty() {
-                    log_partial_error(
-                        &mut self.warned_probe_error,
-                        &self.path,
-                        &err,
-                        "Failed reading replacement log after draining records; delivering collected lines",
-                    );
-                    return Ok(PollBatch {
-                        lines: std::mem::take(lines),
-                        has_more: false,
-                    });
-                }
-                Err(err)
-            }
-        }
-    }
 
-    /// Reads newly appended complete lines up to `MAX_BYTES_PER_POLL` bytes and reports
-    /// whether additional unread bytes remain in the file.
-    #[cfg(unix)]
-    pub(crate) fn poll_batch(&mut self) -> std::io::Result<PollBatch> {
-        let mut lines = Vec::new();
-
-        if self.file.is_none() {
-            match File::open(&self.path) {
-                Ok(mut f) => {
-                    let meta = f.metadata()?;
-                    let identity = file_identity(&meta);
-                    if !self.initialized && self.start_at_end {
-                        let (offset, checkpoint) = init_start_at_end(&mut f)?;
-                        self.open_identity = Some(identity);
-                        self.offset = offset;
-                        self.prefix_checkpoint = checkpoint;
-                        self.initialized = true;
-                        self.file = Some(f);
-                        return Ok(PollBatch::empty());
-                    }
-                    self.open_identity = Some(identity);
-                    self.initialized = true;
-                    self.offset = 0;
-                    self.pending.clear();
-                    self.prefix_checkpoint.clear();
-                    self.file = Some(f);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(PollBatch::empty());
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        // First drain newly appended bytes from the currently open handle (including records
-        // written to a renamed file right before logrotate replaced the path).
-        let remaining_budget = match self.drain_open_handle(&mut lines, MAX_BYTES_PER_POLL)? {
-            DrainOutcome::Eof { remaining_budget } => remaining_budget,
-            DrainOutcome::BudgetExhausted => {
-                return Ok(PollBatch {
-                    lines,
-                    has_more: true,
-                });
-            }
-            DrainOutcome::PartialError => {
-                return Ok(PollBatch {
-                    lines,
-                    has_more: false,
-                });
-            }
-        };
-
-        // Check whether the path now points to a replaced file (logrotate).
-        // If records were already collected from the old handle, deliver them even if the
-        // subsequent path metadata lookup fails temporarily.
-        let replaced = match std::fs::metadata(&self.path) {
-            Ok(path_meta) => self.open_identity != Some(file_identity(&path_meta)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => {
-                if !lines.is_empty() {
-                    log_partial_error(
-                        &mut self.warned_probe_error,
-                        &self.path,
-                        &err,
-                        "Metadata lookup failed after draining records; delivering collected lines",
-                    );
-                    return Ok(PollBatch {
-                        lines,
-                        has_more: false,
-                    });
-                }
-                return Err(err);
-            }
-        };
-
-        if !replaced {
-            self.warned_probe_error = false;
-            return Ok(PollBatch {
-                lines,
-                has_more: false,
-            });
-        }
-
-        debug!(
-            path = %self.path.display(),
-            "Log rotation detected; switching to replacement file at offset 0"
-        );
-        self.file = None;
-        self.offset = 0;
-        self.pending.clear();
-        self.prefix_checkpoint.clear();
-        self.open_identity = None;
-
-        match File::open(&self.path).and_then(|fresh| {
-            let identity = file_identity(&fresh.metadata()?);
-            Ok((fresh, identity))
-        }) {
-            Ok((fresh, identity)) => {
-                self.open_identity = Some(identity);
-                self.finish_replacement_open(fresh, &mut lines, remaining_budget)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                self.warned_probe_error = false;
-                Ok(PollBatch {
-                    lines,
-                    has_more: false,
-                })
-            }
-            Err(err) => {
-                if !lines.is_empty() {
-                    log_partial_error(
-                        &mut self.warned_probe_error,
-                        &self.path,
-                        &err,
-                        "Failed opening replacement log after draining old records; delivering collected lines",
-                    );
-                    return Ok(PollBatch {
-                        lines,
-                        has_more: false,
-                    });
-                }
-                Err(err)
-            }
-        }
-    }
-
-    /// Reads newly appended complete lines on non-Unix platforms up to `MAX_BYTES_PER_POLL`
-    /// bytes. Retains the open handle so records written to the old file before rename are
-    /// drained first, then checks the configured path's creation timestamp/length/samples to
-    /// detect replacements of any size.
-    #[cfg(not(unix))]
-    pub(crate) fn poll_batch(&mut self) -> std::io::Result<PollBatch> {
-        let mut lines = Vec::new();
-
-        if self.file.is_none() {
-            match File::open(&self.path) {
-                Ok(mut f) => {
-                    let meta = f.metadata()?;
-                    let created = meta.created().ok();
-                    if !self.initialized && self.start_at_end {
-                        let (offset, checkpoint) = init_start_at_end(&mut f)?;
-                        self.last_created = created;
-                        self.offset = offset;
-                        self.prefix_checkpoint = checkpoint;
-                        self.initialized = true;
-                        self.file = Some(f);
-                        return Ok(PollBatch::empty());
-                    }
-                    self.last_created = created;
-                    self.initialized = true;
-                    self.offset = 0;
-                    self.pending.clear();
-                    self.prefix_checkpoint.clear();
-                    self.file = Some(f);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(PollBatch::empty());
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        // 1. Drain newly appended bytes from the retained handle first (bounded per poll).
-        let remaining_budget = match self.drain_open_handle(&mut lines, MAX_BYTES_PER_POLL)? {
-            DrainOutcome::Eof { remaining_budget } => remaining_budget,
-            DrainOutcome::BudgetExhausted => {
-                return Ok(PollBatch {
-                    lines,
-                    has_more: true,
-                });
-            }
-            DrainOutcome::PartialError => {
-                return Ok(PollBatch {
-                    lines,
-                    has_more: false,
-                });
-            }
-        };
-
-        // 2. Check configured path metadata to detect replacement of any size.
-        //    Note: Windows NTFS file system tunneling preserves `created()` for up to 15s
-        //    after rename+recreate, and some filesystems lack `created()` entirely. Therefore,
-        //    when neither length-shrink nor creation-time mismatch already proves replacement,
-        //    always compare the retained handle against a fresh open of `self.path` by length
-        //    and content sample (after draining remaining records from the old handle above).
-        let mut preopened_replacement: Option<(File, std::fs::Metadata)> = None;
-        let replaced = match std::fs::metadata(&self.path) {
-            Ok(path_meta) => {
-                let path_created = path_meta.created().ok();
-                if path_meta.len() < self.offset
-                    || (self.last_created.is_some()
-                        && path_created.is_some()
-                        && self.last_created != path_created)
-                {
-                    true
-                } else if let Some(ref mut open_file) = self.file {
-                    match File::open(&self.path).and_then(|mut candidate| {
-                        let cand_meta = candidate.metadata()?;
-                        let differs = files_differ_by_sample(
-                            open_file,
-                            &mut candidate,
-                            cand_meta.len(),
-                            self.offset,
-                        )?;
-                        Ok((candidate, cand_meta, differs))
-                    }) {
-                        Ok((candidate, cand_meta, differs)) => {
-                            if differs {
-                                preopened_replacement = Some((candidate, cand_meta));
+            let before_offset = front.offset;
+            let mut staged_lines = Vec::new();
+            match front.read_lines(&mut staged_lines, budget) {
+                Ok(drained_to_eof) => {
+                    // Verify the file generation still matches `prefix_checkpoint` BEFORE
+                    // publishing `staged_lines` so records read at a stale offset during a
+                    // mid-drain copytruncate+regrowth are discarded and never emitted twice.
+                    let post_rewritten = if !staged_lines.is_empty() || front.offset > before_offset
+                    {
+                        match front.is_rewritten() {
+                            Ok(rewritten) => rewritten,
+                            Err(err) => {
+                                if !staged_lines.is_empty() {
+                                    lines.append(&mut staged_lines);
+                                    log_partial_error(
+                                        &mut self.warned_read_error,
+                                        &self.path,
+                                        &err,
+                                        "Post-read verification failed after draining records; delivering collected lines",
+                                    );
+                                    return Ok(DrainOutcome::PartialError);
+                                }
+                                return Err(err);
                             }
-                            differs
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(err) => {
-                            if !lines.is_empty() {
-                                log_partial_error(
-                                    &mut self.warned_probe_error,
-                                    &self.path,
-                                    &err,
-                                    "Fallback replacement probe failed after draining records; delivering collected lines",
-                                );
-                                return Ok(PollBatch {
-                                    lines,
-                                    has_more: false,
-                                });
-                            }
+                    } else {
+                        false
+                    };
+
+                    if post_rewritten {
+                        debug!(
+                            path = %self.path.display(),
+                            discarded_lines = staged_lines.len(),
+                            "Log file rewritten mid-drain; discarding stale-generation batch and resetting to offset 0"
+                        );
+                        front.reset_to_start()?;
+                        continue;
+                    }
+
+                    self.warned_read_error = false;
+                    lines.append(&mut staged_lines);
+                    if !drained_to_eof {
+                        return Ok(DrainOutcome::BudgetExhausted);
+                    }
+                    let consumed = front.offset.saturating_sub(before_offset) as usize;
+                    return Ok(DrainOutcome::Eof {
+                        remaining_budget: budget.saturating_sub(consumed),
+                    });
+                }
+                Err(err) => {
+                    if !staged_lines.is_empty() {
+                        if front.is_rewritten().unwrap_or(false) {
+                            let _ = front.reset_to_start();
                             return Err(err);
                         }
+                        lines.append(&mut staged_lines);
+                        log_partial_error(
+                            &mut self.warned_read_error,
+                            &self.path,
+                            &err,
+                            "Read error after draining records from retained handle; delivering collected lines",
+                        );
+                        return Ok(DrainOutcome::PartialError);
                     }
-                } else {
-                    false
+                    return Err(err);
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => {
-                if !lines.is_empty() {
-                    log_partial_error(
-                        &mut self.warned_probe_error,
-                        &self.path,
-                        &err,
-                        "Metadata lookup failed after draining records; delivering collected lines",
-                    );
-                    return Ok(PollBatch {
-                        lines,
-                        has_more: false,
-                    });
-                }
-                return Err(err);
-            }
-        };
-
-        if !replaced {
-            self.warned_probe_error = false;
-            return Ok(PollBatch {
-                lines,
-                has_more: false,
-            });
         }
 
-        debug!(
-            path = %self.path.display(),
-            "Log replacement detected; switching to replacement file at offset 0"
-        );
-        self.file = None;
-        self.offset = 0;
-        self.pending.clear();
-        self.prefix_checkpoint.clear();
-        self.last_created = None;
+        Ok(DrainOutcome::RetryNextPoll)
+    }
 
-        let open_res = match preopened_replacement {
-            Some((fresh, fresh_meta)) => Ok((fresh, fresh_meta)),
-            None => File::open(&self.path).and_then(|fresh| {
-                let meta = fresh.metadata()?;
-                Ok((fresh, meta))
-            }),
+    fn probe_and_enqueue_replacement(&mut self) -> std::io::Result<bool> {
+        if self.handles.len() >= MAX_QUEUED_ROTATIONS {
+            if !self.warned_queue_full {
+                warn!(
+                    path = %self.path.display(),
+                    queued = self.handles.len(),
+                    "Queued rotated log handles reached limit; waiting for older files to drain"
+                );
+                self.warned_queue_full = true;
+            } else {
+                debug!(
+                    path = %self.path.display(),
+                    queued = self.handles.len(),
+                    "Queued rotated log handles still at limit"
+                );
+            }
+            return Ok(false);
+        }
+        self.warned_queue_full = false;
+
+        let Some(newest) = self.handles.back() else {
+            return Ok(false);
         };
-
-        match open_res {
-            Ok((fresh, fresh_meta)) => {
-                self.last_created = fresh_meta.created().ok();
-                self.finish_replacement_open(fresh, &mut lines, remaining_budget)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        match probe_replacement_for(&self.path, newest) {
+            Ok(Some(replacement)) => {
+                debug!(
+                    path = %self.path.display(),
+                    queued_handles = self.handles.len() + 1,
+                    "Log replacement detected; retaining replacement handle in rotation queue"
+                );
                 self.warned_probe_error = false;
-                Ok(PollBatch {
-                    lines,
-                    has_more: false,
-                })
+                self.handles.push_back(replacement);
+                Ok(true)
             }
-            Err(err) => {
-                if !lines.is_empty() {
-                    log_partial_error(
-                        &mut self.warned_probe_error,
-                        &self.path,
-                        &err,
-                        "Failed opening replacement log after draining old records; delivering collected lines",
-                    );
-                    return Ok(PollBatch {
-                        lines,
-                        has_more: false,
-                    });
-                }
-                Err(err)
+            Ok(None) => {
+                self.warned_probe_error = false;
+                Ok(false)
             }
+            Err(err) => Err(err),
         }
     }
 }
 
-fn log_partial_error(
-    warned: &mut bool,
-    path: &std::path::Path,
-    err: &std::io::Error,
-    message: &str,
-) {
+fn log_partial_error(warned: &mut bool, path: &Path, err: &std::io::Error, message: &str) {
     if !*warned {
         warn!(path = %path.display(), error = %err, "{message}");
         *warned = true;
@@ -562,6 +507,40 @@ fn log_partial_error(
 fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+fn probe_replacement_for(
+    path: &Path,
+    newest: &TrackedFile,
+) -> std::io::Result<Option<TrackedFile>> {
+    let path_meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if file_identity(&path_meta) == newest.identity {
+        return Ok(None);
+    }
+    match TrackedFile::open(path) {
+        Ok(fresh) if fresh.identity != newest.identity => Ok(Some(fresh)),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_replacement_for(
+    path: &Path,
+    newest: &TrackedFile,
+) -> std::io::Result<Option<TrackedFile>> {
+    match TrackedFile::open(path) {
+        Ok(candidate) if candidate.handle != newest.handle => Ok(Some(candidate)),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Initializes `(offset, prefix_checkpoint)` for `start_at_end = true` by reading up to
@@ -588,7 +567,6 @@ fn init_start_at_end(file: &mut File) -> std::io::Result<(u64, Vec<u8>)> {
 
     let end_offset = file.seek(SeekFrom::End(0))?;
     if end_offset < CHECKPOINT_BYTES as u64 {
-        // File shrank below the prefix window while opening; start cleanly at 0.
         file.seek(SeekFrom::Start(0))?;
         return Ok((0, Vec::new()));
     }
@@ -614,54 +592,6 @@ fn checkpoint_mismatch(
         file.seek(SeekFrom::Start(restore_offset))?;
     }
     Ok(mismatch)
-}
-
-#[cfg(not(unix))]
-fn files_differ_by_sample(
-    open_file: &mut File,
-    candidate: &mut File,
-    cand_len: u64,
-    restore_offset: u64,
-) -> std::io::Result<bool> {
-    // Sample `open_file` length AFTER `cand_len` was already read.
-    // On a monotonically growing append-only log, if both handles refer to the SAME file,
-    // `open_len_after >= cand_len` holds even under concurrent appends. Conversely, if
-    // `open_len_after < cand_len`, the path now refers to a larger replacement file (even
-    // if that replacement preserved the old file's entire prefix).
-    let open_len_after = open_file.metadata()?.len();
-    if open_len_after < cand_len {
-        return Ok(true);
-    }
-
-    // Compare immutable content slices inside `0..cand_len` (guaranteed <= open_len_after)
-    // so concurrent appends to the SAME open file never trigger a false rotation/replay.
-    let sample_len = cand_len.min(4096) as usize;
-    if sample_len == 0 {
-        return Ok(false);
-    }
-
-    let mut open_prefix = vec![0u8; sample_len];
-    let mut cand_prefix = vec![0u8; sample_len];
-    open_file.seek(SeekFrom::Start(0))?;
-    open_file.read_exact(&mut open_prefix)?;
-    candidate.seek(SeekFrom::Start(0))?;
-    candidate.read_exact(&mut cand_prefix)?;
-
-    let mut differs = open_prefix != cand_prefix;
-    if !differs && cand_len > 4096 {
-        let tail_start = cand_len - sample_len as u64;
-        let mut open_tail = vec![0u8; sample_len];
-        let mut cand_tail = vec![0u8; sample_len];
-        open_file.seek(SeekFrom::Start(tail_start))?;
-        open_file.read_exact(&mut open_tail)?;
-        candidate.seek(SeekFrom::Start(tail_start))?;
-        candidate.read_exact(&mut cand_tail)?;
-        differs = open_tail != cand_tail;
-    }
-
-    open_file.seek(SeekFrom::Start(restore_offset))?;
-    candidate.seek(SeekFrom::Start(0))?;
-    Ok(differs)
 }
 
 /// Reads complete lines from `*offset` up to `max_bytes`, returning `Ok(true)` if EOF was
@@ -962,8 +892,6 @@ mod tests {
         let mut tailer = LogTailer::new(path.clone(), true);
         assert!(tailer.poll_new_lines().expect("init").is_empty());
 
-        // Simulate `copytruncate` + immediate regrowth larger than the previous offset on the
-        // SAME file/inode (truncate in place via `set_len(0)` + write two new records).
         let rec1 =
             "Dec 24 00:01:01 h sshd[2]: Failed password for root from 198.51.100.1 port 22 ssh2\n";
         let rec2 =
@@ -993,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_checkpoint_stays_bound_to_consumed_bytes_and_catches_mid_poll_rewrite() {
+    fn inline_checkpoint_prevents_duplicate_delivery_when_copytruncate_races_drain() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("auth.log");
         let rec0 = "Dec 24 00:00:01 h sshd[1]: Accepted password for orig_u from 10.0.0.1\n";
@@ -1002,48 +930,111 @@ mod tests {
         let mut tailer = LogTailer::new(path.clone(), false);
         let first = tailer.poll_new_lines().expect("first poll");
         assert_eq!(first.len(), 1);
-        assert_eq!(tailer.offset, rec0.len() as u64);
-        assert_eq!(tailer.prefix_checkpoint, rec0.as_bytes());
+        assert_eq!(tailer.handles[0].offset, rec0.len() as u64);
+        assert_eq!(tailer.handles[0].prefix_checkpoint, rec0.as_bytes());
 
-        // Simulate copytruncate + regrowth racing AFTER checkpoint validation (i.e. bytes
-        // 0..rec0.len() already live in `prefix_checkpoint`, then the file is rewritten to
-        // a larger size and a subsequent drain reads bytes starting at `offset`).
+        // Inject copytruncate + regrowth AFTER pre-read checkpoint validation and BEFORE
+        // `read_available_lines` runs, then assert the COMBINED records delivered across the
+        // racing poll and the follow-up poll contain each rewritten record exactly once.
         let rew1 = "Dec 24 00:01:01 h sshd[2]: Failed password for root from 198.51.100.10\n";
         let rew2 = "Dec 24 00:01:02 h sshd[3]: Failed password for admin from 198.51.100.11\n";
         let rewritten_all = format!("{rew1}{rew2}");
         assert!(rewritten_all.len() > rec0.len());
-        std::fs::write(&path, &rewritten_all).expect("rewrite file in place");
 
-        // Even if read_available_lines advances from old `offset` during that race window,
-        // it must never overwrite `prefix_checkpoint[0..rec0.len()]`, so the next poll's
-        // `checkpoint_mismatch` still detects the rewrite and recovers both rewritten lines.
+        let race_batch = tailer
+            .poll_batch_with_hook(|| {
+                std::fs::write(&path, &rewritten_all).expect("rewrite file mid-poll");
+            })
+            .expect("racing poll");
+        let followup_batch = tailer.poll_batch().expect("follow-up poll");
+
+        let mut combined = race_batch.lines;
+        combined.extend(followup_batch.lines);
+        assert_eq!(
+            combined,
+            vec![rew1.trim_end().to_string(), rew2.trim_end().to_string()],
+            "rewritten records must be delivered once total with zero duplicates"
+        );
+        assert_eq!(
+            tailer.handles[0].prefix_checkpoint,
+            rewritten_all.as_bytes()
+        );
+    }
+
+    #[test]
+    fn bounded_batch_retains_replacement_handle_across_double_rotation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.log");
+        let rot1 = dir.path().join("auth.log.1");
+        let rot2 = dir.path().join("auth.log.2");
+
+        // Write File A exceeding MAX_BYTES_PER_POLL (256 KiB).
+        let a_lines = 4_000usize;
+        let mut payload_a = String::with_capacity(a_lines * 96);
+        for i in 0..a_lines {
+            payload_a.push_str(&format!(
+                "Dec 24 00:00:01 h sshd[{i}]: Failed password for fileA_{i} from 198.51.100.1 port 22 ssh2\n"
+            ));
+        }
+        assert!(payload_a.len() > MAX_BYTES_PER_POLL);
+
+        // Open File A via an initial seed record, then append >256 KiB and rotate A -> B.
+        std::fs::write(
+            &path,
+            "Dec 24 00:00:00 h sshd[0]: Accepted password for seed from 10.0.0.1 port 22 ssh2\n",
+        )
+        .expect("write seed");
+        let mut tailer = LogTailer::new(path.clone(), false);
+        assert_eq!(tailer.poll_new_lines().expect("open A").len(), 1);
+
         {
-            let open_file = tailer.file.as_mut().expect("open handle");
-            let mut race_lines = Vec::new();
-            read_available_lines(
-                open_file,
-                &mut tailer.offset,
-                &mut tailer.pending,
-                &mut tailer.prefix_checkpoint,
-                &mut race_lines,
-                MAX_BYTES_PER_POLL,
-            )
-            .expect("mid-race drain");
-            assert!(tailer.prefix_checkpoint.starts_with(rec0.as_bytes()));
-            assert_eq!(tailer.offset, rewritten_all.len() as u64);
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("append A");
+            f.write_all(payload_a.as_bytes()).expect("write burst A");
+            f.flush().expect("flush A");
+        }
+        // Rotate A -> auth.log.1 and create B while A has >256 KiB unread.
+        std::fs::rename(&path, &rot1).expect("rotate A -> rot1");
+        let rec_b = "Dec 24 00:05:00 h sshd[9001]: Accepted publickey for mid_rot_B from 203.0.113.20 port 22 ssh2\n";
+        std::fs::write(&path, rec_b).expect("write file B");
+
+        // Poll 1 hits MAX_BYTES_PER_POLL on A and MUST retain B's handle before returning.
+        let batch1 = tailer.poll_batch().expect("poll 1 bounded batch");
+        assert!(batch1.has_more);
+        assert!(batch1.lines.len() < a_lines);
+        assert_eq!(
+            tailer.handles.len(),
+            2,
+            "replacement file B must be retained alongside draining file A before returning"
+        );
+
+        // Simulate a SECOND rotation (B -> auth.log.2, create C) while batch1 delivery waits.
+        std::fs::rename(&path, &rot2).expect("rotate B -> rot2");
+        let rec_c = "Dec 24 00:06:00 h sshd[9002]: Accepted publickey for final_rot_C from 203.0.113.21 port 22 ssh2\n";
+        std::fs::write(&path, rec_c).expect("write file C");
+
+        let mut all = batch1.lines;
+        let mut has_more = batch1.has_more;
+        let mut iterations = 1usize;
+        while has_more {
+            let batch = tailer.poll_batch().expect("follow-up bounded batch");
+            all.extend(batch.lines);
+            has_more = batch.has_more;
+            iterations += 1;
+            assert!(iterations < 32, "must drain cleanly in bounded batches");
         }
 
-        let recovered = tailer
-            .poll_new_lines()
-            .expect("next poll must detect preserved prefix mismatch");
-        assert_eq!(
-            recovered.len(),
-            2,
-            "both rewritten records must be recovered: {recovered:?}"
+        assert_eq!(all.len(), a_lines + 2);
+        assert!(all[0].contains("fileA_0"));
+        assert!(all[a_lines - 1].contains(&format!("fileA_{}", a_lines - 1)));
+        assert!(
+            all[a_lines].contains("mid_rot_B"),
+            "file B must not be skipped across double rotation: {:?}",
+            &all[a_lines..]
         );
-        assert!(recovered[0].contains("198.51.100.10"));
-        assert!(recovered[1].contains("198.51.100.11"));
-        assert_eq!(tailer.prefix_checkpoint, rewritten_all.as_bytes());
+        assert!(all[a_lines + 1].contains("final_rot_C"));
     }
 
     #[test]
@@ -1125,8 +1116,6 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let handle = tokio::spawn(async move { watcher.run(tx).await });
 
-        // Wait deterministically for initial `start_at_end` open by appending a probe record
-        // until the watcher emits it.
         let ready = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 {
@@ -1149,7 +1138,6 @@ mod tests {
         .await;
         assert!(ready.is_ok(), "watcher should emit readiness probe");
 
-        // Append a >256 KiB burst and drain every event through the 4-slot bounded channel.
         let burst_lines = 3_500usize;
         let mut burst = String::with_capacity(burst_lines * 96);
         for i in 0..burst_lines {
@@ -1201,7 +1189,6 @@ mod tests {
         let mut tailer = LogTailer::new(path.clone(), true);
         assert!(tailer.poll_new_lines().expect("init").is_empty());
 
-        // Append a record to the old file, then rotate via rename and create a replacement file.
         {
             let mut old_file = OpenOptions::new().append(true).open(&path).expect("append");
             writeln!(
@@ -1234,8 +1221,6 @@ mod tests {
         let mut tailer = LogTailer::new(path.clone(), true);
         assert!(tailer.poll_new_lines().expect("init").is_empty());
 
-        // Append an unread record to the old file, then rotate to a STRICTLY LARGER replacement
-        // so detection cannot rely on `path_meta.len() < self.offset`.
         {
             let mut old_file = OpenOptions::new().append(true).open(&path).expect("append");
             writeln!(
@@ -1245,15 +1230,11 @@ mod tests {
             .expect("write pre-rot");
         }
         let old_len = std::fs::metadata(&path).expect("old meta").len();
-        std::thread::sleep(Duration::from_millis(25));
         std::fs::rename(&path, &rotated_path).expect("rename");
         let replacement = "Dec 24 00:00:02 prod-host-replacement sshd[2026]: Accepted publickey for win_post_rot from 10.0.0.9 port 51234 ssh2\n";
         std::fs::write(&path, replacement).expect("write larger replacement");
         let replacement_len = std::fs::metadata(&path).expect("new meta").len();
-        assert!(
-            replacement_len > old_len,
-            "replacement ({replacement_len}B) must exceed drained old file ({old_len}B)"
-        );
+        assert!(replacement_len > old_len);
 
         let read_lines = tailer.poll_new_lines().expect("poll after replacement");
         assert_eq!(read_lines.len(), 2);
@@ -1263,7 +1244,7 @@ mod tests {
 
     #[cfg(not(unix))]
     #[test]
-    fn windows_tailer_detects_larger_replacement_without_creation_time() {
+    fn windows_tailer_detects_larger_replacement_preserving_old_prefix() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("auth.log");
         let rotated_path = dir.path().join("auth.log.old");
@@ -1271,45 +1252,8 @@ mod tests {
 
         let mut tailer = LogTailer::new(path.clone(), true);
         assert!(tailer.poll_new_lines().expect("init").is_empty());
-        // Simulate a filesystem where `metadata.created()` is unavailable.
-        tailer.last_created = None;
-
-        {
-            let mut old_file = OpenOptions::new().append(true).open(&path).expect("append");
-            writeln!(
-                old_file,
-                "Dec 24 00:00:01 h sshd[1]: Accepted password for no_ctime_pre from 10.0.0.8"
-            )
-            .expect("write pre-rot");
-        }
-        let old_len = std::fs::metadata(&path).expect("old meta").len();
-        std::fs::rename(&path, &rotated_path).expect("rename");
-        let replacement = "Dec 24 00:00:02 prod-host-replacement sshd[2026]: Accepted publickey for no_ctime_post from 10.0.0.9 port 51234 ssh2\n";
-        std::fs::write(&path, replacement).expect("write larger replacement");
-        let replacement_len = std::fs::metadata(&path).expect("new meta").len();
-        assert!(replacement_len > old_len);
-
-        let read_lines = tailer.poll_new_lines().expect("poll without ctime");
-        assert_eq!(read_lines.len(), 2);
-        assert!(read_lines[0].contains("no_ctime_pre"));
-        assert!(read_lines[1].contains("no_ctime_post"));
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn windows_tailer_detects_larger_replacement_preserving_old_prefix_without_creation_time() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("auth.log");
-        let rotated_path = dir.path().join("auth.log.old");
-        std::fs::write(&path, "short\n").expect("write short initial");
-
-        let mut tailer = LogTailer::new(path.clone(), true);
-        assert!(tailer.poll_new_lines().expect("init").is_empty());
-        // Simulate a filesystem where `metadata.created()` is unavailable.
-        tailer.last_created = None;
 
         std::fs::rename(&path, &rotated_path).expect("rename");
-        // Replacement preserves the exact old prefix ("short\n") and appends a new SSH record.
         std::fs::write(
             &path,
             "short\nDec 24 00:00:02 host sshd[2]: Failed password for root from 192.0.2.1 port 22 ssh2\n",
@@ -1320,6 +1264,39 @@ mod tests {
         assert!(
             read_lines.iter().any(|l| parse_auth_line(l).is_some()),
             "replacement preserving old prefix must still be detected and read: {read_lines:?}"
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn windows_tailer_detects_same_length_middle_only_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.log");
+        let rotated_path = dir.path().join("auth.log.old");
+
+        let head = format!("{}\n", "H".repeat(5_000));
+        let tail = format!("{}\n", "T".repeat(5_000));
+        let orig_mid = "Dec 24 00:00:01 h sshd[1]: Accepted password for orig_mid_u from 10.0.0.10 port 22 ssh2\n";
+        let repl_mid = "Dec 24 00:00:01 h sshd[1]: Accepted password for repl_mid_u from 10.0.0.11 port 22 ssh2\n";
+        assert_eq!(orig_mid.len(), repl_mid.len());
+
+        let orig_content = format!("{head}{orig_mid}{tail}");
+        let repl_content = format!("{head}{repl_mid}{tail}");
+        assert_eq!(orig_content.len(), repl_content.len());
+        std::fs::write(&path, &orig_content).expect("write original");
+
+        let mut tailer = LogTailer::new(path.clone(), true);
+        assert!(tailer.poll_new_lines().expect("init").is_empty());
+
+        std::fs::rename(&path, &rotated_path).expect("rename");
+        std::fs::write(&path, &repl_content).expect("write same-length middle-only replacement");
+
+        let read_lines = tailer
+            .poll_new_lines()
+            .expect("poll same-length middle-only replacement");
+        assert!(
+            read_lines.iter().any(|l| l.contains("repl_mid_u")),
+            "same-length middle-only replacement must be detected via kernel file identity: {read_lines:?}"
         );
     }
 }

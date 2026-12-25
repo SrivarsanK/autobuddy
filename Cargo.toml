@@ -32,6 +32,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 sd-notify = "0.5"
 tracing-journald = "0.3"
 
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
