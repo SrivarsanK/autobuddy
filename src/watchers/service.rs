@@ -38,7 +38,8 @@ pub async fn check_http_probe(client: &reqwest::Client, probe: &HttpProbeConfig)
             }
         }
         Err(err) => ProbeStatus::Unhealthy {
-            reason: err.to_string(),
+            // Strip probe URL (including any query string or credentials) from transport error text.
+            reason: err.without_url().to_string(),
         },
     }
 }

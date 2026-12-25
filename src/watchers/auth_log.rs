@@ -123,11 +123,12 @@ impl LogTailer {
                 open_file.seek(SeekFrom::Start(0))?;
             }
             read_available_lines(open_file, &mut self.offset, &mut self.pending, &mut lines)?;
-            if self.prefix_checkpoint.len() < CHECKPOINT_BYTES
-                && self.offset > self.prefix_checkpoint.len() as u64
-            {
-                self.prefix_checkpoint = read_prefix_checkpoint(open_file, self.offset)?;
-            }
+            refresh_prefix_checkpoint(
+                open_file,
+                &self.path,
+                self.offset,
+                &mut self.prefix_checkpoint,
+            );
         }
 
         // Check whether the path now points to a replaced file (logrotate).
@@ -167,9 +168,12 @@ impl LogTailer {
                         &mut self.pending,
                         &mut lines,
                     )?;
-                    if self.offset > 0 {
-                        self.prefix_checkpoint = read_prefix_checkpoint(&mut fresh, self.offset)?;
-                    }
+                    refresh_prefix_checkpoint(
+                        &mut fresh,
+                        &self.path,
+                        self.offset,
+                        &mut self.prefix_checkpoint,
+                    );
                     self.file = Some(fresh);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -235,11 +239,12 @@ impl LogTailer {
                 open_file.seek(SeekFrom::Start(0))?;
             }
             read_available_lines(open_file, &mut self.offset, &mut self.pending, &mut lines)?;
-            if self.prefix_checkpoint.len() < CHECKPOINT_BYTES
-                && self.offset > self.prefix_checkpoint.len() as u64
-            {
-                self.prefix_checkpoint = read_prefix_checkpoint(open_file, self.offset)?;
-            }
+            refresh_prefix_checkpoint(
+                open_file,
+                &self.path,
+                self.offset,
+                &mut self.prefix_checkpoint,
+            );
         }
 
         // 2. Check configured path metadata to detect replacement of any size.
@@ -329,9 +334,12 @@ impl LogTailer {
                         &mut self.pending,
                         &mut lines,
                     )?;
-                    if self.offset > 0 {
-                        self.prefix_checkpoint = read_prefix_checkpoint(&mut fresh, self.offset)?;
-                    }
+                    refresh_prefix_checkpoint(
+                        &mut fresh,
+                        &self.path,
+                        self.offset,
+                        &mut self.prefix_checkpoint,
+                    );
                     self.file = Some(fresh);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -369,6 +377,28 @@ fn read_prefix_checkpoint(file: &mut File, offset: u64) -> std::io::Result<Vec<u
     file.read_exact(&mut buf)?;
     file.seek(SeekFrom::Start(offset))?;
     Ok(buf)
+}
+
+/// Refreshes the bounded prefix checkpoint after records have already been drained,
+/// never discarding collected lines if a concurrent truncation races the checkpoint read.
+fn refresh_prefix_checkpoint(
+    file: &mut File,
+    path: &std::path::Path,
+    offset: u64,
+    checkpoint: &mut Vec<u8>,
+) {
+    if checkpoint.len() < CHECKPOINT_BYTES && offset > checkpoint.len() as u64 {
+        match read_prefix_checkpoint(file, offset) {
+            Ok(cp) => *checkpoint = cp,
+            Err(err) => {
+                debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "Unable to refresh log prefix checkpoint after draining records; preserving collected lines"
+                );
+            }
+        }
+    }
 }
 
 fn checkpoint_mismatch(

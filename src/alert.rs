@@ -101,17 +101,17 @@ impl AlertEngine {
                     true,
                 )
             }
-            Event::HttpProbeFailed { name, url, reason } => (
+            Event::HttpProbeFailed { name, reason, .. } => (
                 format!("http_down:{name}"),
-                format!("HTTP probe failed [{name}] ({url}): {reason}"),
+                format!("HTTP probe failed [{name}]: {reason}"),
                 Severity::Critical,
                 false,
             ),
-            Event::HttpProbeRecovered { name, url, status } => {
+            Event::HttpProbeRecovered { name, status, .. } => {
                 self.cooldowns.remove(&format!("http_down:{name}"));
                 (
                     format!("http_up:{name}"),
-                    format!("HTTP probe recovered [{name}] ({url}): HTTP {status}"),
+                    format!("HTTP probe recovered [{name}]: HTTP {status}"),
                     Severity::Info,
                     true,
                 )
@@ -388,5 +388,34 @@ mod tests {
         assert_eq!(sev, Severity::Critical);
         assert!(msg.contains("Hint:"));
         assert!(msg.contains("Unresolved Rust module import"));
+    }
+
+    #[test]
+    fn http_probe_alerts_omit_url_credentials_and_query_strings() {
+        let mut engine = AlertEngine::new(mock_thresholds(85.0, 90.0, 80.0), BuddyMode::Chatty);
+        let secret_url = "https://ops:superpass@internal.example.local/health?api_key=SECRET123";
+
+        let down = Event::HttpProbeFailed {
+            name: "payments-api".to_string(),
+            url: secret_url.to_string(),
+            reason: "HTTP 503 (expected 200)".to_string(),
+        };
+        let (down_msg, sev) = engine.process(&down).expect("probe fail alert");
+        assert_eq!(sev, Severity::Critical);
+        assert!(down_msg.contains("payments-api"));
+        assert!(!down_msg.contains("superpass"));
+        assert!(!down_msg.contains("SECRET123"));
+        assert!(!down_msg.contains("internal.example.local"));
+
+        let up = Event::HttpProbeRecovered {
+            name: "payments-api".to_string(),
+            url: secret_url.to_string(),
+            status: 200,
+        };
+        let (up_msg, up_sev) = engine.process(&up).expect("probe recovery alert");
+        assert_eq!(up_sev, Severity::Info);
+        assert!(up_msg.contains("payments-api"));
+        assert!(!up_msg.contains("SECRET123"));
+        assert!(!up_msg.contains("internal.example.local"));
     }
 }

@@ -869,6 +869,26 @@ pub fn load_mode_override(path: &Path) -> Option<BuddyMode> {
     }
 }
 
+/// Loads a previously persisted runtime `buddy_mode` override ONLY when `config_path` has
+/// not been modified more recently than the override file, so an operator's explicit edit
+/// to `autobuddy.toml` followed by a restart always takes precedence over an older ChatOps
+/// `/mode` override.
+pub fn load_effective_mode_override(mode_path: &Path, config_path: &Path) -> Option<BuddyMode> {
+    let mode_mtime = fs::metadata(mode_path).and_then(|m| m.modified()).ok();
+    let cfg_mtime = fs::metadata(config_path).and_then(|m| m.modified()).ok();
+    if let (Some(cm), Some(mm)) = (cfg_mtime, mode_mtime)
+        && cm > mm
+    {
+        tracing::info!(
+            config = %config_path.display(),
+            mode_state = %mode_path.display(),
+            "Config file modified more recently than runtime mode override; honoring TOML buddy_mode"
+        );
+        return None;
+    }
+    load_mode_override(mode_path)
+}
+
 /// Atomically persists the daemon's runtime `buddy_mode` to its own state file without
 /// touching operator-owned `autobuddy.toml`.
 pub fn save_mode_override(path: &Path, mode: BuddyMode) -> Result<(), ConfigError> {
@@ -1359,5 +1379,31 @@ allowed_chat_ids = [12345]
         );
         assert!(report.errors.iter().any(|e| e.contains("--force")));
         assert!(report.errors.iter().any(|e| e.contains("nginx;rm -rf /")));
+    }
+
+    #[test]
+    fn newer_toml_edit_supersedes_older_runtime_mode_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("autobuddy.toml");
+        let mode_path = dir.path().join("autobuddy.mode.toml");
+
+        let cfg = Config {
+            buddy_mode: BuddyMode::Normal,
+            ..Default::default()
+        };
+        cfg.save(&cfg_path).expect("save initial config");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Runtime Telegram /mode change writes sidecar after config creation -> override applies.
+        save_mode_override(&mode_path, BuddyMode::Silent).expect("save mode override");
+        assert_eq!(
+            load_effective_mode_override(&mode_path, &cfg_path),
+            Some(BuddyMode::Silent)
+        );
+
+        // Operator later edits autobuddy.toml -> strictly newer config mtime supersedes override.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cfg.save(&cfg_path).expect("operator re-saves config");
+        assert_eq!(load_effective_mode_override(&mode_path, &cfg_path), None);
     }
 }

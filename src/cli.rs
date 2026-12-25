@@ -1,7 +1,7 @@
 use crate::alert::AlertEngine;
 use crate::auth::AuthGuard;
 use crate::config::{
-    BuddyMode, Config, load_mode_override, resolve_mode_state_path, save_mode_override,
+    BuddyMode, Config, load_effective_mode_override, resolve_mode_state_path, save_mode_override,
     write_restricted_file,
 };
 use crate::event::{Event, ServiceKind, Severity};
@@ -296,7 +296,7 @@ async fn handle_status(
         .clone()
         .unwrap_or_else(|| default_state_path(config_path));
     if let Ok(mode_path) = resolve_mode_state_path(config_path, Some(&effective_healer_state))
-        && let Some(persisted_mode) = load_mode_override(&mode_path)
+        && let Some(persisted_mode) = load_effective_mode_override(&mode_path, config_path)
     {
         config.buddy_mode = persisted_mode;
     }
@@ -524,7 +524,7 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
         healer_cfg.state_path = Some(default_state_path(config_path));
     }
     let mode_state_path = resolve_mode_state_path(config_path, healer_cfg.state_path.as_deref())?;
-    if let Some(persisted_mode) = load_mode_override(&mode_state_path) {
+    if let Some(persisted_mode) = load_effective_mode_override(&mode_state_path, config_path) {
         current_config.buddy_mode = persisted_mode;
     }
 
@@ -699,13 +699,14 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                         {
                             info!(unit = %name, "Canceled deferred auto-heal timer after unit recovery");
                         }
+                        let incident_key = format!("service:{kind:?}:{name}");
+                        // Always clear any unsent Down alert for this incident BEFORE applying the
+                        // BuddyMode filter so Normal/Silent mode never delivers a stale Down alert
+                        // after the service has already recovered.
+                        alerts.supersede_incident(&incident_key).await;
                         if let Some((msg, sev)) = alert_engine.process(&event) {
                             alerts
-                                .enqueue_for_incident(
-                                    msg,
-                                    sev,
-                                    Some(format!("service:{kind:?}:{name}")),
-                                )
+                                .enqueue_for_incident(msg, sev, Some(incident_key))
                                 .await;
                         }
                     }
@@ -754,9 +755,11 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                     }
                     other => {
                         let incident_key = match &other {
-                            Event::HttpProbeFailed { name, .. }
-                            | Event::HttpProbeRecovered { name, .. } => {
-                                Some(format!("http:{name}"))
+                            Event::HttpProbeFailed { name, .. } => Some(format!("http:{name}")),
+                            Event::HttpProbeRecovered { name, .. } => {
+                                let key = format!("http:{name}");
+                                alerts.supersede_incident(&key).await;
+                                Some(key)
                             }
                             _ => None,
                         };
@@ -956,6 +959,15 @@ impl AlertDispatcher {
     async fn enqueue_for_incident(&self, msg: String, sev: Severity, incident_key: Option<String>) {
         self.state.lock().await.enqueue(msg, sev, incident_key);
         self.notify.notify_one();
+    }
+
+    /// Removes any unsent queued alert for an incident independent of BuddyMode filtering.
+    async fn supersede_incident(&self, incident_key: &str) {
+        self.state
+            .lock()
+            .await
+            .items
+            .retain(|existing| existing.incident_key.as_deref() != Some(incident_key));
     }
 }
 
@@ -1599,5 +1611,31 @@ mod tests {
         let rec_id = q.items.front().expect("rec").id;
         assert!(q.record_failure(rec_id, true));
         assert!(q.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn supersede_incident_clears_stale_down_alert_even_when_mode_filters_recovery() {
+        let alerts = AlertDispatcher::recording();
+        alerts
+            .enqueue_for_incident(
+                "Service down: nginx".to_string(),
+                Severity::Critical,
+                Some("service:SystemdUnit:nginx".to_string()),
+            )
+            .await;
+        alerts
+            .enqueue_for_incident(
+                "HTTP probe failed [api]: timeout".to_string(),
+                Severity::Critical,
+                Some("http:api".to_string()),
+            )
+            .await;
+
+        // Normal mode filters Info recovery messages, so supersede_incident must clear the
+        // queued Down alert independently of AlertEngine output.
+        alerts.supersede_incident("service:SystemdUnit:nginx").await;
+        let items = &alerts.state.lock().await.items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].incident_key.as_deref(), Some("http:api"));
     }
 }
