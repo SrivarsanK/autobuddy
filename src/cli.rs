@@ -457,7 +457,7 @@ fn build_watch_notification(
             }
         } else {
             Event::DangerousCommand {
-                raw: format!("{program_name} (matched rule: {rule}; args and cwd omitted)"),
+                raw: format!("{program_name} (blocked by configured rule; details omitted)"),
                 cwd: PathBuf::new(),
                 blocked: true,
             }
@@ -761,6 +761,7 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
 }
 
 const MAX_ALERT_QUEUE: usize = 64;
+const MAX_ALERT_ATTEMPTS: u32 = 12;
 const ALERT_RETRY_BASE_SECS: u64 = 5;
 const ALERT_RETRY_MAX_SECS: u64 = 30;
 const UNKNOWN_STATE_RETRY_BASE: Duration = Duration::from_secs(10);
@@ -771,6 +772,7 @@ struct QueuedAlert {
     id: u64,
     msg: String,
     sev: Severity,
+    attempts: u32,
 }
 
 #[derive(Default)]
@@ -779,9 +781,53 @@ struct AlertQueueState {
     items: VecDeque<QueuedAlert>,
 }
 
+impl AlertQueueState {
+    fn enqueue(&mut self, msg: String, sev: Severity) {
+        if self.items.len() >= MAX_ALERT_QUEUE {
+            // Prefer evicting the oldest non-Critical alert before dropping a Critical alert.
+            if let Some(pos) = self.items.iter().position(|a| a.sev < Severity::Critical) {
+                self.items.remove(pos);
+            } else {
+                self.items.pop_front();
+            }
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.items.push_back(QueuedAlert {
+            id,
+            msg,
+            sev,
+            attempts: 0,
+        });
+    }
+
+    fn complete_delivered(&mut self, id: u64) {
+        if self.items.front().is_some_and(|head| head.id == id) {
+            self.items.pop_front();
+        }
+    }
+
+    /// Rotates a failed head alert to the back of the queue (up to `MAX_ALERT_ATTEMPTS`)
+    /// so a single poison/repeatedly failing alert cannot head-of-line block subsequent
+    /// incident or healing notifications. Returns `true` if dropped after max attempts.
+    fn record_failure_and_rotate(&mut self, id: u64) -> bool {
+        if !self.items.front().is_some_and(|head| head.id == id) {
+            return false;
+        }
+        if let Some(mut item) = self.items.pop_front() {
+            item.attempts = item.attempts.saturating_add(1);
+            if item.attempts >= MAX_ALERT_ATTEMPTS {
+                return true;
+            }
+            self.items.push_back(item);
+        }
+        false
+    }
+}
+
 /// Non-blocking outbound Telegram alert dispatcher backed by a dedicated delivery worker.
-/// Retains failed alerts (including auto-heal outcomes) in a bounded retry queue and
-/// honors graceful shutdown immediately.
+/// Retains failed alerts (including auto-heal outcomes) in a bounded retry queue, rotates
+/// failing alerts to avoid head-of-line blocking, and honors graceful shutdown immediately.
 #[derive(Clone)]
 struct AlertDispatcher {
     state: Arc<Mutex<AlertQueueState>>,
@@ -797,12 +843,15 @@ impl AlertDispatcher {
 
         tokio::spawn(async move {
             let mut retry_delay_secs = ALERT_RETRY_BASE_SECS;
+            let mut consecutive_failures: usize = 0;
             loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
                 let next = { worker_state.lock().await.items.front().cloned() };
                 let Some(item) = next else {
+                    consecutive_failures = 0;
+                    retry_delay_secs = ALERT_RETRY_BASE_SECS;
                     tokio::select! {
                         () = worker_notify.notified() => continue,
                         _ = shutdown_rx.changed() => break,
@@ -816,26 +865,43 @@ impl AlertDispatcher {
 
                 match send_res {
                     Ok(()) => {
-                        let mut guard = worker_state.lock().await;
-                        if guard.items.front().is_some_and(|head| head.id == item.id) {
-                            guard.items.pop_front();
-                        }
+                        worker_state.lock().await.complete_delivered(item.id);
+                        consecutive_failures = 0;
                         retry_delay_secs = ALERT_RETRY_BASE_SECS;
                     }
                     Err(err) => {
-                        let pending = worker_state.lock().await.items.len();
-                        warn!(
-                            error = %err,
-                            pending,
-                            retry_in_secs = retry_delay_secs,
-                            "Telegram alert delivery failed; retaining in retry queue"
-                        );
-                        tokio::select! {
-                            () = tokio::time::sleep(Duration::from_secs(retry_delay_secs)) => {}
-                            _ = shutdown_rx.changed() => break,
+                        let (dropped, pending) = {
+                            let mut guard = worker_state.lock().await;
+                            let dropped = guard.record_failure_and_rotate(item.id);
+                            (dropped, guard.items.len())
+                        };
+                        if dropped {
+                            error!(
+                                error = %err,
+                                max_attempts = MAX_ALERT_ATTEMPTS,
+                                pending,
+                                "Dropping alert after max failed delivery attempts to prevent head-of-line blocking"
+                            );
+                        } else {
+                            warn!(
+                                error = %err,
+                                attempt = item.attempts + 1,
+                                pending,
+                                "Telegram alert delivery failed; rotated to back of retry queue"
+                            );
                         }
-                        retry_delay_secs =
-                            (retry_delay_secs.saturating_mul(2)).min(ALERT_RETRY_MAX_SECS);
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        // Only back off once a full pass across queued items has failed, so
+                        // unrelated alerts behind a single failing message are tried promptly.
+                        if pending > 0 && consecutive_failures >= pending {
+                            tokio::select! {
+                                () = tokio::time::sleep(Duration::from_secs(retry_delay_secs)) => {}
+                                _ = shutdown_rx.changed() => break,
+                            }
+                            retry_delay_secs =
+                                (retry_delay_secs.saturating_mul(2)).min(ALERT_RETRY_MAX_SECS);
+                            consecutive_failures = 0;
+                        }
                     }
                 }
             }
@@ -853,19 +919,7 @@ impl AlertDispatcher {
     }
 
     async fn enqueue(&self, msg: String, sev: Severity) {
-        let mut guard = self.state.lock().await;
-        if guard.items.len() >= MAX_ALERT_QUEUE {
-            // Prefer evicting the oldest non-Critical alert before dropping a Critical alert.
-            if let Some(pos) = guard.items.iter().position(|a| a.sev < Severity::Critical) {
-                guard.items.remove(pos);
-            } else {
-                guard.items.pop_front();
-            }
-        }
-        guard.next_id = guard.next_id.saturating_add(1);
-        let id = guard.next_id;
-        guard.items.push_back(QueuedAlert { id, msg, sev });
-        drop(guard);
+        self.state.lock().await.enqueue(msg, sev);
         self.notify.notify_one();
     }
 }
@@ -1436,7 +1490,7 @@ mod tests {
             exit_code: 126,
             duration_secs: 0,
             timed_out: false,
-            blocked_by_rule: Some("rm -rf".to_string()),
+            blocked_by_rule: Some("rm -rf /srv/private-tenant".to_string()),
             log_tail: String::new(),
             hint: None,
         };
@@ -1449,8 +1503,40 @@ mod tests {
         )
         .expect("minimal blocked notification");
         assert!(blocked_minimal.contains("rm"));
-        assert!(blocked_minimal.contains("rm -rf"));
+        assert!(blocked_minimal.contains("blocked by configured rule"));
         assert!(!blocked_minimal.contains("private-tenant"));
-        assert!(!blocked_minimal.contains("/srv/private-tenant/data"));
+        assert!(!blocked_minimal.contains("/srv/private-tenant"));
+
+        let (blocked_verbose, _) = build_watch_notification(
+            "rm",
+            &blocked,
+            Path::new("/srv/private-tenant"),
+            true,
+            &thresholds,
+        )
+        .expect("verbose blocked notification");
+        assert!(blocked_verbose.contains("rm -rf /srv/private-tenant"));
+    }
+
+    #[test]
+    fn alert_queue_rotates_failing_head_and_drops_after_max_attempts() {
+        let mut q = AlertQueueState::default();
+        q.enqueue("poison-alert".to_string(), Severity::Warning);
+        q.enqueue("healthy-alert".to_string(), Severity::Critical);
+
+        let poison_id = q.items.front().expect("head").id;
+        assert!(!q.record_failure_and_rotate(poison_id));
+        // Next alert moves to front immediately instead of being head-of-line blocked.
+        let next = q.items.front().expect("next").clone();
+        assert_eq!(next.msg, "healthy-alert");
+        q.complete_delivered(next.id);
+
+        // Repeated failures eventually drop the poison alert.
+        let mut dropped = false;
+        for _ in 1..MAX_ALERT_ATTEMPTS {
+            dropped = q.record_failure_and_rotate(poison_id);
+        }
+        assert!(dropped, "poison alert must drop after MAX_ALERT_ATTEMPTS");
+        assert!(q.items.is_empty());
     }
 }

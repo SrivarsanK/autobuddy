@@ -232,14 +232,12 @@ impl LogTailer {
                 {
                     true
                 } else if let Some(ref mut open_file) = self.file {
-                    let open_len = open_file.metadata().map(|m| m.len()).unwrap_or(self.offset);
                     match File::open(&self.path) {
                         Ok(mut candidate) => {
                             let cand_meta = candidate.metadata()?;
                             let differs = files_differ_by_sample(
                                 open_file,
                                 &mut candidate,
-                                open_len,
                                 cand_meta.len(),
                                 self.offset,
                             )?;
@@ -334,20 +332,22 @@ fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
 fn files_differ_by_sample(
     open_file: &mut File,
     candidate: &mut File,
-    open_len: u64,
     cand_len: u64,
     restore_offset: u64,
 ) -> std::io::Result<bool> {
-    // If the retained handle is still at 0 bytes while the path has data, switching at
-    // offset 0 cannot replay any historical records.
-    if open_len == 0 {
-        return Ok(cand_len > 0);
+    // Sample `open_file` length AFTER `cand_len` was already read.
+    // On a monotonically growing append-only log, if both handles refer to the SAME file,
+    // `open_len_after >= cand_len` holds even under concurrent appends. Conversely, if
+    // `open_len_after < cand_len`, the path now refers to a larger replacement file (even
+    // if that replacement preserved the old file's entire prefix).
+    let open_len_after = open_file.metadata()?.len();
+    if open_len_after < cand_len {
+        return Ok(true);
     }
 
-    // Compare immutable content slices inside `0..min(open_len, cand_len)` so concurrent
-    // appends to the SAME open file never trigger a false rotation/replay.
-    let shared_len = open_len.min(cand_len);
-    let sample_len = shared_len.min(4096) as usize;
+    // Compare immutable content slices inside `0..cand_len` (guaranteed <= open_len_after)
+    // so concurrent appends to the SAME open file never trigger a false rotation/replay.
+    let sample_len = cand_len.min(4096) as usize;
     if sample_len == 0 {
         return Ok(false);
     }
@@ -360,8 +360,8 @@ fn files_differ_by_sample(
     candidate.read_exact(&mut cand_prefix)?;
 
     let mut differs = open_prefix != cand_prefix;
-    if !differs && shared_len > 4096 {
-        let tail_start = shared_len - sample_len as u64;
+    if !differs && cand_len > 4096 {
+        let tail_start = cand_len - sample_len as u64;
         let mut open_tail = vec![0u8; sample_len];
         let mut cand_tail = vec![0u8; sample_len];
         open_file.seek(SeekFrom::Start(tail_start))?;
@@ -719,5 +719,33 @@ mod tests {
         assert_eq!(read_lines.len(), 2);
         assert!(read_lines[0].contains("no_ctime_pre"));
         assert!(read_lines[1].contains("no_ctime_post"));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn windows_tailer_detects_larger_replacement_preserving_old_prefix_without_creation_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.log");
+        let rotated_path = dir.path().join("auth.log.old");
+        std::fs::write(&path, "short\n").expect("write short initial");
+
+        let mut tailer = LogTailer::new(path.clone(), true);
+        assert!(tailer.poll_new_lines().expect("init").is_empty());
+        // Simulate a filesystem where `metadata.created()` is unavailable.
+        tailer.last_created = None;
+
+        std::fs::rename(&path, &rotated_path).expect("rename");
+        // Replacement preserves the exact old prefix ("short\n") and appends a new SSH record.
+        std::fs::write(
+            &path,
+            "short\nDec 24 00:00:02 host sshd[2]: Failed password for root from 192.0.2.1 port 22 ssh2\n",
+        )
+        .expect("write preserved-prefix replacement");
+
+        let read_lines = tailer.poll_new_lines().expect("poll preserved-prefix");
+        assert!(
+            read_lines.iter().any(|l| parse_auth_line(l).is_some()),
+            "replacement preserving old prefix must still be detected and read: {read_lines:?}"
+        );
     }
 }

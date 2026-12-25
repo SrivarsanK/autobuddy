@@ -16,6 +16,7 @@ ROLLBACK_ONLY=false
 VERSION="latest"
 TMP_DIR=""
 WAS_ACTIVE=false
+WAS_ENABLED=false
 ROLLBACK_ARMED=false
 INSTALL_COMMITTED=false
 
@@ -89,8 +90,8 @@ restore_from_durable_backup() {
     return 1
   fi
 
-  local old_bin_kind="" old_bin_link="" old_unit_kind="" old_unit_link="" old_was_active=""
-  local has_bin_kind=false has_unit_kind=false has_was_active=false
+  local old_bin_kind="" old_bin_link="" old_unit_kind="" old_unit_link="" old_was_active="" old_was_enabled=""
+  local has_bin_kind=false has_unit_kind=false has_was_active=false has_was_enabled=false
   while IFS='=' read -r key val; do
     case "$key" in
       OLD_BIN_KIND) old_bin_kind="$val"; has_bin_kind=true ;;
@@ -98,11 +99,12 @@ restore_from_durable_backup() {
       OLD_UNIT_KIND) old_unit_kind="$val"; has_unit_kind=true ;;
       OLD_UNIT_LINK) old_unit_link="$val" ;;
       WAS_ACTIVE) old_was_active="$val"; has_was_active=true ;;
+      WAS_ENABLED) old_was_enabled="$val"; has_was_enabled=true ;;
     esac
   done <<< "$meta_content"
 
   # Validate metadata completeness and backup integrity BEFORE modifying any installed artifact.
-  if [[ "$has_bin_kind" != "true" || "$has_unit_kind" != "true" || "$has_was_active" != "true" ]]; then
+  if [[ "$has_bin_kind" != "true" || "$has_unit_kind" != "true" || "$has_was_active" != "true" || "$has_was_enabled" != "true" ]]; then
     echo "Error: incomplete rollback metadata at ${ROLLBACK_META}; aborting rollback." >&2
     return 1
   fi
@@ -151,17 +153,26 @@ restore_from_durable_backup() {
       return 1
       ;;
   esac
+  case "$old_was_enabled" in
+    true|false) ;;
+    *)
+      echo "Error: invalid WAS_ENABLED='${old_was_enabled}' in ${ROLLBACK_META}; aborting rollback." >&2
+      return 1
+      ;;
+  esac
 
   echo "Rolling back autobuddy installation from durable record ${ROLLBACK_DIR}..." >&2
 
-  # Stop any currently running replacement daemon before restoring predecessor files so
-  # `systemctl start` below actually launches the restored binary and unit.
-  if systemctl is-active --quiet autobuddy 2>/dev/null; then
-    if ! sudo systemctl stop autobuddy; then
-      echo "Error: failed to stop running autobuddy service before rollback; aborting." >&2
-      return 1
-    fi
-  fi
+  # Stop any currently running or activating replacement daemon before restoring predecessor
+  # files so `systemctl start` below actually launches the restored binary and unit.
+  case "$(systemctl show -p ActiveState --value autobuddy 2>/dev/null || true)" in
+    active|activating|reloading|refreshing|deactivating)
+      if ! sudo systemctl stop autobuddy; then
+        echo "Error: failed to stop running autobuddy service before rollback; aborting." >&2
+        return 1
+      fi
+      ;;
+  esac
 
   # Restore unit and reload systemd BEFORE restoring binary so systemd always holds
   # the unit definition matching the restored binary.
@@ -202,6 +213,23 @@ restore_from_durable_backup() {
   if ! sudo systemctl daemon-reload; then
     echo "Error: failed to reload systemd during rollback" >&2
     rc=1
+  fi
+
+  # Restore prior boot-time enablement policy.
+  if [[ "$old_unit_kind" != "none" && "$old_unit_link" != "/dev/null" ]]; then
+    if [[ "$old_was_enabled" == "true" ]]; then
+      if ! sudo systemctl enable autobuddy >/dev/null 2>&1; then
+        echo "Error: failed to restore enabled state for autobuddy during rollback" >&2
+        rc=1
+      fi
+    else
+      if ! sudo systemctl disable autobuddy >/dev/null 2>&1; then
+        echo "Error: failed to restore disabled state for autobuddy during rollback" >&2
+        rc=1
+      fi
+    fi
+  elif [[ "$old_unit_kind" == "none" ]]; then
+    sudo systemctl disable autobuddy >/dev/null 2>&1 || true
   fi
 
   case "$old_bin_kind" in
@@ -403,12 +431,17 @@ EOF
   echo "Wrote restricted secrets file (mode 0600) to ${ENV_FILE}"
 fi
 
-# Persist a durable recovery record (including active service state) BEFORE stopping
-# the running daemon or modifying installed artifacts, so even SIGKILL right after stop
-# preserves the obligation to restart the monitor on the next run.
+# Persist a durable recovery record (including active and enabled service state) BEFORE
+# stopping the running daemon or modifying installed artifacts, so even SIGKILL right after
+# stop preserves the obligation to restore the monitor on the next run.
 echo "Recording durable rollback snapshot at ${ROLLBACK_DIR}..."
-if systemctl is-active --quiet autobuddy 2>/dev/null; then
-  WAS_ACTIVE=true
+case "$(systemctl show -p ActiveState --value autobuddy 2>/dev/null || true)" in
+  active|activating|reloading|refreshing)
+    WAS_ACTIVE=true
+    ;;
+esac
+if systemctl is-enabled --quiet autobuddy 2>/dev/null; then
+  WAS_ENABLED=true
 fi
 
 sudo rm -rf "$ROLLBACK_DIR"
@@ -440,6 +473,7 @@ OLD_BIN_LINK=${OLD_BIN_LINK}
 OLD_UNIT_KIND=${OLD_UNIT_KIND}
 OLD_UNIT_LINK=${OLD_UNIT_LINK}
 WAS_ACTIVE=${WAS_ACTIVE}
+WAS_ENABLED=${WAS_ENABLED}
 EOF
 sudo chmod 0600 "${ROLLBACK_META}.tmp"
 sudo mv -f "${ROLLBACK_META}.tmp" "$ROLLBACK_META"
@@ -482,10 +516,13 @@ if [[ "$WAS_ACTIVE" == "true" ]]; then
   sudo systemctl start autobuddy
 fi
 
-# Commit transaction by clearing durable rollback snapshot.
+# Commit durably by unlinking ROLLBACK_META first so a subsequent run can NEVER mistake
+# a committed installation for an interrupted cutover even if directory cleanup fails.
+sudo rm -f "$ROLLBACK_META"
+sync
 INSTALL_COMMITTED=true
 if ! sudo rm -rf "$ROLLBACK_DIR"; then
-  echo "Warning: installation succeeded, but failed to remove ${ROLLBACK_DIR}; remove it before re-running." >&2
+  echo "Warning: installation committed, but failed to remove backup directory ${ROLLBACK_DIR}." >&2
 fi
 
 echo "Installation complete."
