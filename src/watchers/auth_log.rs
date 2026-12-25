@@ -11,6 +11,7 @@ use tracing::{debug, info, warn};
 
 const READ_CHUNK_BYTES: usize = 8192;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
+const CHECKPOINT_BYTES: usize = 512;
 
 static SSH_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -57,6 +58,7 @@ pub struct LogTailer {
     last_created: Option<std::time::SystemTime>,
     offset: u64,
     pending: Vec<u8>,
+    prefix_checkpoint: Vec<u8>,
     initialized: bool,
     start_at_end: bool,
 }
@@ -72,6 +74,7 @@ impl LogTailer {
             last_created: None,
             offset: 0,
             pending: Vec::new(),
+            prefix_checkpoint: Vec::new(),
             initialized: false,
             start_at_end,
         }
@@ -89,6 +92,7 @@ impl LogTailer {
                     self.open_identity = Some(file_identity(&meta));
                     if !self.initialized && self.start_at_end {
                         self.offset = meta.len();
+                        self.prefix_checkpoint = read_prefix_checkpoint(&mut f, self.offset)?;
                         f.seek(SeekFrom::Start(self.offset))?;
                         self.initialized = true;
                         self.file = Some(f);
@@ -97,6 +101,7 @@ impl LogTailer {
                     self.initialized = true;
                     self.offset = 0;
                     self.pending.clear();
+                    self.prefix_checkpoint.clear();
                     self.file = Some(f);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(lines),
@@ -108,13 +113,21 @@ impl LogTailer {
         // records written to a renamed file right before logrotate replaced the path).
         if let Some(ref mut open_file) = self.file {
             let handle_meta = open_file.metadata()?;
-            if handle_meta.len() < self.offset {
-                debug!(path = %self.path.display(), "Log file truncated in place; resetting offset to 0");
+            let rewritten = handle_meta.len() < self.offset
+                || checkpoint_mismatch(open_file, &self.prefix_checkpoint, self.offset)?;
+            if rewritten {
+                debug!(path = %self.path.display(), "Log file truncated or rewritten in place; resetting offset to 0");
                 self.offset = 0;
                 self.pending.clear();
+                self.prefix_checkpoint.clear();
                 open_file.seek(SeekFrom::Start(0))?;
             }
             read_available_lines(open_file, &mut self.offset, &mut self.pending, &mut lines)?;
+            if self.prefix_checkpoint.len() < CHECKPOINT_BYTES
+                && self.offset > self.prefix_checkpoint.len() as u64
+            {
+                self.prefix_checkpoint = read_prefix_checkpoint(open_file, self.offset)?;
+            }
         }
 
         // Check whether the path now points to a replaced file (logrotate).
@@ -141,6 +154,7 @@ impl LogTailer {
             self.file = None;
             self.offset = 0;
             self.pending.clear();
+            self.prefix_checkpoint.clear();
             self.open_identity = None;
 
             match File::open(&self.path) {
@@ -153,6 +167,9 @@ impl LogTailer {
                         &mut self.pending,
                         &mut lines,
                     )?;
+                    if self.offset > 0 {
+                        self.prefix_checkpoint = read_prefix_checkpoint(&mut fresh, self.offset)?;
+                    }
                     self.file = Some(fresh);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -187,6 +204,7 @@ impl LogTailer {
                     self.last_created = meta.created().ok();
                     if !self.initialized && self.start_at_end {
                         self.offset = meta.len();
+                        self.prefix_checkpoint = read_prefix_checkpoint(&mut f, self.offset)?;
                         f.seek(SeekFrom::Start(self.offset))?;
                         self.initialized = true;
                         self.file = Some(f);
@@ -195,6 +213,7 @@ impl LogTailer {
                     self.initialized = true;
                     self.offset = 0;
                     self.pending.clear();
+                    self.prefix_checkpoint.clear();
                     self.file = Some(f);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(lines),
@@ -203,16 +222,24 @@ impl LogTailer {
         }
 
         // 1. Drain any newly appended bytes from the retained handle first (including records
-        //    written right before a rename/rotation).
+        //    written right before a rename/rotation, or after copytruncate + regrowth).
         if let Some(ref mut open_file) = self.file {
             let handle_meta = open_file.metadata()?;
-            if handle_meta.len() < self.offset {
-                debug!(path = %self.path.display(), "Log file truncated in place; resetting offset to 0");
+            let rewritten = handle_meta.len() < self.offset
+                || checkpoint_mismatch(open_file, &self.prefix_checkpoint, self.offset)?;
+            if rewritten {
+                debug!(path = %self.path.display(), "Log file truncated or rewritten in place; resetting offset to 0");
                 self.offset = 0;
                 self.pending.clear();
+                self.prefix_checkpoint.clear();
                 open_file.seek(SeekFrom::Start(0))?;
             }
             read_available_lines(open_file, &mut self.offset, &mut self.pending, &mut lines)?;
+            if self.prefix_checkpoint.len() < CHECKPOINT_BYTES
+                && self.offset > self.prefix_checkpoint.len() as u64
+            {
+                self.prefix_checkpoint = read_prefix_checkpoint(open_file, self.offset)?;
+            }
         }
 
         // 2. Check configured path metadata to detect replacement of any size.
@@ -282,6 +309,7 @@ impl LogTailer {
             self.file = None;
             self.offset = 0;
             self.pending.clear();
+            self.prefix_checkpoint.clear();
             self.last_created = None;
 
             let open_res = match preopened_replacement {
@@ -301,6 +329,9 @@ impl LogTailer {
                         &mut self.pending,
                         &mut lines,
                     )?;
+                    if self.offset > 0 {
+                        self.prefix_checkpoint = read_prefix_checkpoint(&mut fresh, self.offset)?;
+                    }
                     self.file = Some(fresh);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -326,6 +357,37 @@ impl LogTailer {
 fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
+}
+
+fn read_prefix_checkpoint(file: &mut File, offset: u64) -> std::io::Result<Vec<u8>> {
+    let take = offset.min(CHECKPOINT_BYTES as u64) as usize;
+    if take == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; take];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut buf)?;
+    file.seek(SeekFrom::Start(offset))?;
+    Ok(buf)
+}
+
+fn checkpoint_mismatch(
+    file: &mut File,
+    checkpoint: &[u8],
+    restore_offset: u64,
+) -> std::io::Result<bool> {
+    if checkpoint.is_empty() {
+        return Ok(false);
+    }
+    let mut current = vec![0u8; checkpoint.len()];
+    file.seek(SeekFrom::Start(0))?;
+    let mismatch = match file.read_exact(&mut current) {
+        Ok(()) => current != checkpoint,
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => true,
+        Err(err) => return Err(err),
+    };
+    file.seek(SeekFrom::Start(restore_offset))?;
+    Ok(mismatch)
 }
 
 #[cfg(not(unix))]
@@ -614,6 +676,46 @@ mod tests {
         let after_truncate = tailer.poll_new_lines().expect("post-truncate poll");
         assert_eq!(after_truncate, vec!["rotated".to_string()]);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn tailer_detects_copytruncate_followed_by_regrowth_past_previous_offset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.log");
+        let initial = "Dec 24 00:00:01 h sshd[1]: Accepted password for init_u from 10.0.0.1\n";
+        std::fs::write(&path, initial).expect("write initial");
+
+        let mut tailer = LogTailer::new(path.clone(), true);
+        assert!(tailer.poll_new_lines().expect("init").is_empty());
+
+        // Simulate `copytruncate` + immediate regrowth larger than the previous offset on the
+        // SAME file/inode (truncate in place via `set_len(0)` + write two new records).
+        let rec1 =
+            "Dec 24 00:01:01 h sshd[2]: Failed password for root from 198.51.100.1 port 22 ssh2\n";
+        let rec2 =
+            "Dec 24 00:01:02 h sshd[3]: Failed password for admin from 198.51.100.2 port 22 ssh2\n";
+        assert!(rec1.len() + rec2.len() > initial.len());
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .expect("truncate in place");
+            file.write_all(rec1.as_bytes()).expect("write rec1");
+            file.write_all(rec2.as_bytes()).expect("write rec2");
+            file.flush().expect("flush");
+        }
+
+        let recovered = tailer
+            .poll_new_lines()
+            .expect("poll after copytruncate+regrowth");
+        assert_eq!(
+            recovered.len(),
+            2,
+            "both rewritten records must be read: {recovered:?}"
+        );
+        assert!(recovered[0].contains("198.51.100.1"));
+        assert!(recovered[1].contains("198.51.100.2"));
     }
 
     #[cfg(unix)]

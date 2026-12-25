@@ -77,6 +77,18 @@ impl TelegramBot {
         Ok(())
     }
 
+    /// Returns `true` only when `err` represents a confirmed permanent Telegram Bot API
+    /// client rejection (e.g. invalid chat, blocked bot, malformed entities). Network errors,
+    /// HTTP 429 RetryAfter, I/O errors, and unknown API errors return `false` so callers
+    /// retain alerts for retry after transient connectivity recovery.
+    pub fn is_permanent_rejection(err: &anyhow::Error) -> bool {
+        matches!(
+            err.downcast_ref::<teloxide::RequestError>(),
+            Some(teloxide::RequestError::Api(api_err))
+                if !matches!(api_err, teloxide::ApiError::Unknown(_))
+        )
+    }
+
     pub async fn verify_credentials(&self) -> anyhow::Result<String> {
         let me = self.bot.get_me().await?;
         Ok(me.username().to_string())

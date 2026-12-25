@@ -11,12 +11,13 @@ DROPIN_DIR="/etc/systemd/system/autobuddy.service.d"
 MIGRATED_DROPIN="${DROPIN_DIR}/90-migrated-env.conf"
 ROLLBACK_DIR="/var/lib/autobuddy/install-rollback"
 ROLLBACK_META="${ROLLBACK_DIR}/state.env"
+LOCK_FILE="/var/lib/autobuddy/install.lock"
 FROM_SOURCE=false
 ROLLBACK_ONLY=false
 VERSION="latest"
 TMP_DIR=""
 WAS_ACTIVE=false
-WAS_ENABLED=false
+OLD_ENABLE_STATE="absent"
 ROLLBACK_ARMED=false
 INSTALL_COMMITTED=false
 
@@ -67,6 +68,21 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 1
 fi
 
+if ! command -v flock >/dev/null 2>&1; then
+  echo "Error: 'flock' (util-linux) is required for exclusive installation locking." >&2
+  exit 1
+fi
+
+# Acquire a host-wide exclusive lock before inspecting or modifying rollback state or host
+# artifacts so concurrent invocations cannot interfere with an active cutover or rollback.
+sudo mkdir -p /var/lib/autobuddy
+sudo sh -c 'umask 022 && [ -f "$1" ] || : > "$1"' _ "$LOCK_FILE"
+exec 9<"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "Error: another autobuddy installation or rollback is already in progress." >&2
+  exit 1
+fi
+
 write_migrated_env_dropin() {
   sudo install -d -m 0755 "$DROPIN_DIR" || return 1
   sudo tee "${MIGRATED_DROPIN}.tmp" > /dev/null <<EOF || return 1
@@ -90,8 +106,8 @@ restore_from_durable_backup() {
     return 1
   fi
 
-  local old_bin_kind="" old_bin_link="" old_unit_kind="" old_unit_link="" old_was_active="" old_was_enabled=""
-  local has_bin_kind=false has_unit_kind=false has_was_active=false has_was_enabled=false
+  local old_bin_kind="" old_bin_link="" old_unit_kind="" old_unit_link="" old_was_active="" old_enable_state=""
+  local has_bin_kind=false has_unit_kind=false has_was_active=false has_enable_state=false
   while IFS='=' read -r key val; do
     case "$key" in
       OLD_BIN_KIND) old_bin_kind="$val"; has_bin_kind=true ;;
@@ -99,12 +115,12 @@ restore_from_durable_backup() {
       OLD_UNIT_KIND) old_unit_kind="$val"; has_unit_kind=true ;;
       OLD_UNIT_LINK) old_unit_link="$val" ;;
       WAS_ACTIVE) old_was_active="$val"; has_was_active=true ;;
-      WAS_ENABLED) old_was_enabled="$val"; has_was_enabled=true ;;
+      OLD_ENABLE_STATE) old_enable_state="$val"; has_enable_state=true ;;
     esac
   done <<< "$meta_content"
 
   # Validate metadata completeness and backup integrity BEFORE modifying any installed artifact.
-  if [[ "$has_bin_kind" != "true" || "$has_unit_kind" != "true" || "$has_was_active" != "true" || "$has_was_enabled" != "true" ]]; then
+  if [[ "$has_bin_kind" != "true" || "$has_unit_kind" != "true" || "$has_was_active" != "true" || "$has_enable_state" != "true" ]]; then
     echo "Error: incomplete rollback metadata at ${ROLLBACK_META}; aborting rollback." >&2
     return 1
   fi
@@ -153,10 +169,10 @@ restore_from_durable_backup() {
       return 1
       ;;
   esac
-  case "$old_was_enabled" in
-    true|false) ;;
+  case "$old_enable_state" in
+    enabled|enabled-runtime|disabled|static|indirect|linked|linked-runtime|masked|masked-runtime|generated|transient|absent) ;;
     *)
-      echo "Error: invalid WAS_ENABLED='${old_was_enabled}' in ${ROLLBACK_META}; aborting rollback." >&2
+      echo "Error: invalid OLD_ENABLE_STATE='${old_enable_state}' in ${ROLLBACK_META}; aborting rollback." >&2
       return 1
       ;;
   esac
@@ -173,6 +189,13 @@ restore_from_durable_backup() {
       fi
       ;;
   esac
+
+  # Remove any persistent boot-start enablement introduced by cutover BEFORE restoring
+  # `$SERVICE_FILE`, so `systemctl disable` can never remove a restored `linked` or `masked`
+  # unit symlink (even across repeated `--rollback` runs).
+  if [[ "$old_enable_state" != "enabled" ]]; then
+    sudo systemctl disable autobuddy >/dev/null 2>&1 || true
+  fi
 
   # Restore unit and reload systemd BEFORE restoring binary so systemd always holds
   # the unit definition matching the restored binary.
@@ -215,22 +238,21 @@ restore_from_durable_backup() {
     rc=1
   fi
 
-  # Restore prior boot-time enablement policy.
-  if [[ "$old_unit_kind" != "none" && "$old_unit_link" != "/dev/null" ]]; then
-    if [[ "$old_was_enabled" == "true" ]]; then
+  # Restore prior enablement scope without touching already-restored linked/disabled/masked units.
+  case "$old_enable_state" in
+    enabled)
       if ! sudo systemctl enable autobuddy >/dev/null 2>&1; then
         echo "Error: failed to restore enabled state for autobuddy during rollback" >&2
         rc=1
       fi
-    else
-      if ! sudo systemctl disable autobuddy >/dev/null 2>&1; then
-        echo "Error: failed to restore disabled state for autobuddy during rollback" >&2
+      ;;
+    enabled-runtime)
+      if ! sudo systemctl enable --runtime autobuddy >/dev/null 2>&1; then
+        echo "Error: failed to restore runtime-only enabled state for autobuddy during rollback" >&2
         rc=1
       fi
-    fi
-  elif [[ "$old_unit_kind" == "none" ]]; then
-    sudo systemctl disable autobuddy >/dev/null 2>&1 || true
-  fi
+      ;;
+  esac
 
   case "$old_bin_kind" in
     symlink)
@@ -440,9 +462,15 @@ case "$(systemctl show -p ActiveState --value autobuddy 2>/dev/null || true)" in
     WAS_ACTIVE=true
     ;;
 esac
-if systemctl is-enabled --quiet autobuddy 2>/dev/null; then
-  WAS_ENABLED=true
-fi
+RAW_ENABLE_STATE="$(systemctl is-enabled autobuddy 2>/dev/null || true)"
+case "$RAW_ENABLE_STATE" in
+  enabled|enabled-runtime|disabled|static|indirect|linked|linked-runtime|masked|masked-runtime|generated|transient)
+    OLD_ENABLE_STATE="$RAW_ENABLE_STATE"
+    ;;
+  *)
+    OLD_ENABLE_STATE="absent"
+    ;;
+esac
 
 sudo rm -rf "$ROLLBACK_DIR"
 sudo install -d -m 0700 "$ROLLBACK_DIR"
@@ -473,7 +501,7 @@ OLD_BIN_LINK=${OLD_BIN_LINK}
 OLD_UNIT_KIND=${OLD_UNIT_KIND}
 OLD_UNIT_LINK=${OLD_UNIT_LINK}
 WAS_ACTIVE=${WAS_ACTIVE}
-WAS_ENABLED=${WAS_ENABLED}
+OLD_ENABLE_STATE=${OLD_ENABLE_STATE}
 EOF
 sudo chmod 0600 "${ROLLBACK_META}.tmp"
 sudo mv -f "${ROLLBACK_META}.tmp" "$ROLLBACK_META"

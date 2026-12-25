@@ -700,7 +700,13 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                             info!(unit = %name, "Canceled deferred auto-heal timer after unit recovery");
                         }
                         if let Some((msg, sev)) = alert_engine.process(&event) {
-                            alerts.enqueue(msg, sev).await;
+                            alerts
+                                .enqueue_for_incident(
+                                    msg,
+                                    sev,
+                                    Some(format!("service:{kind:?}:{name}")),
+                                )
+                                .await;
                         }
                     }
                     Event::ServiceDown { ref name, kind, .. } => {
@@ -727,7 +733,13 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                             } else {
                                 msg
                             };
-                            alerts.enqueue(guidance, sev).await;
+                            alerts
+                                .enqueue_for_incident(
+                                    guidance,
+                                    sev,
+                                    Some(format!("service:{kind:?}:{name}")),
+                                )
+                                .await;
                         }
                     }
                     Event::HealRequest { name } => {
@@ -741,8 +753,15 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
                         );
                     }
                     other => {
+                        let incident_key = match &other {
+                            Event::HttpProbeFailed { name, .. }
+                            | Event::HttpProbeRecovered { name, .. } => {
+                                Some(format!("http:{name}"))
+                            }
+                            _ => None,
+                        };
                         if let Some((msg, sev)) = alert_engine.process(&other) {
-                            alerts.enqueue(msg, sev).await;
+                            alerts.enqueue_for_incident(msg, sev, incident_key).await;
                         }
                     }
                 }
@@ -761,7 +780,6 @@ async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
 }
 
 const MAX_ALERT_QUEUE: usize = 64;
-const MAX_ALERT_ATTEMPTS: u32 = 12;
 const ALERT_RETRY_BASE_SECS: u64 = 5;
 const ALERT_RETRY_MAX_SECS: u64 = 30;
 const UNKNOWN_STATE_RETRY_BASE: Duration = Duration::from_secs(10);
@@ -773,6 +791,7 @@ struct QueuedAlert {
     msg: String,
     sev: Severity,
     attempts: u32,
+    incident_key: Option<String>,
 }
 
 #[derive(Default)]
@@ -782,7 +801,13 @@ struct AlertQueueState {
 }
 
 impl AlertQueueState {
-    fn enqueue(&mut self, msg: String, sev: Severity) {
+    fn enqueue(&mut self, msg: String, sev: Severity, incident_key: Option<String>) {
+        // Supersede any unsent transition for the exact same incident so queue rotation can
+        // never deliver an obsolete Down alert after a newer Recovery alert (or vice versa).
+        if let Some(ref key) = incident_key {
+            self.items
+                .retain(|existing| existing.incident_key.as_deref() != Some(key.as_str()));
+        }
         if self.items.len() >= MAX_ALERT_QUEUE {
             // Prefer evicting the oldest non-Critical alert before dropping a Critical alert.
             if let Some(pos) = self.items.iter().position(|a| a.sev < Severity::Critical) {
@@ -798,6 +823,7 @@ impl AlertQueueState {
             msg,
             sev,
             attempts: 0,
+            incident_key,
         });
     }
 
@@ -807,18 +833,22 @@ impl AlertQueueState {
         }
     }
 
-    /// Rotates a failed head alert to the back of the queue (up to `MAX_ALERT_ATTEMPTS`)
-    /// so a single poison/repeatedly failing alert cannot head-of-line block subsequent
-    /// incident or healing notifications. Returns `true` if dropped after max attempts.
-    fn record_failure_and_rotate(&mut self, id: u64) -> bool {
+    /// Handles a failed head alert delivery:
+    /// - Confirmed permanent Telegram rejections are removed immediately so they cannot clog
+    ///   the queue.
+    /// - Transient failures (network outage, 429, 5xx) are rotated to the back of the queue
+    ///   and retained until connectivity recovers (subject to `MAX_ALERT_QUEUE` capacity).
+    ///
+    /// Returns `true` if the alert was dropped due to permanent rejection.
+    fn record_failure(&mut self, id: u64, permanent: bool) -> bool {
         if !self.items.front().is_some_and(|head| head.id == id) {
             return false;
         }
         if let Some(mut item) = self.items.pop_front() {
-            item.attempts = item.attempts.saturating_add(1);
-            if item.attempts >= MAX_ALERT_ATTEMPTS {
+            if permanent {
                 return true;
             }
+            item.attempts = item.attempts.saturating_add(1);
             self.items.push_back(item);
         }
         false
@@ -826,8 +856,9 @@ impl AlertQueueState {
 }
 
 /// Non-blocking outbound Telegram alert dispatcher backed by a dedicated delivery worker.
-/// Retains failed alerts (including auto-heal outcomes) in a bounded retry queue, rotates
-/// failing alerts to avoid head-of-line blocking, and honors graceful shutdown immediately.
+/// Retains transiently failed alerts (including auto-heal outcomes) in a bounded rotating
+/// queue, supersedes obsolete transitions for the same incident, removes confirmed permanent
+/// rejections immediately, and honors graceful shutdown.
 #[derive(Clone)]
 struct AlertDispatcher {
     state: Arc<Mutex<AlertQueueState>>,
@@ -870,37 +901,37 @@ impl AlertDispatcher {
                         retry_delay_secs = ALERT_RETRY_BASE_SECS;
                     }
                     Err(err) => {
+                        let permanent = TelegramBot::is_permanent_rejection(&err);
                         let (dropped, pending) = {
                             let mut guard = worker_state.lock().await;
-                            let dropped = guard.record_failure_and_rotate(item.id);
+                            let dropped = guard.record_failure(item.id, permanent);
                             (dropped, guard.items.len())
                         };
                         if dropped {
                             error!(
                                 error = %err,
-                                max_attempts = MAX_ALERT_ATTEMPTS,
                                 pending,
-                                "Dropping alert after max failed delivery attempts to prevent head-of-line blocking"
+                                "Dropping alert after permanent Telegram API rejection"
                             );
                         } else {
                             warn!(
                                 error = %err,
-                                attempt = item.attempts + 1,
+                                attempt = item.attempts.saturating_add(1),
                                 pending,
-                                "Telegram alert delivery failed; rotated to back of retry queue"
+                                "Transient Telegram delivery failure; retained in rotating retry queue"
                             );
-                        }
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        // Only back off once a full pass across queued items has failed, so
-                        // unrelated alerts behind a single failing message are tried promptly.
-                        if pending > 0 && consecutive_failures >= pending {
-                            tokio::select! {
-                                () = tokio::time::sleep(Duration::from_secs(retry_delay_secs)) => {}
-                                _ = shutdown_rx.changed() => break,
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            // Back off only after a full pass across queued items has failed, so
+                            // unrelated alerts behind a single failing message are tried promptly.
+                            if pending > 0 && consecutive_failures >= pending {
+                                tokio::select! {
+                                    () = tokio::time::sleep(Duration::from_secs(retry_delay_secs)) => {}
+                                    _ = shutdown_rx.changed() => break,
+                                }
+                                retry_delay_secs =
+                                    (retry_delay_secs.saturating_mul(2)).min(ALERT_RETRY_MAX_SECS);
+                                consecutive_failures = 0;
                             }
-                            retry_delay_secs =
-                                (retry_delay_secs.saturating_mul(2)).min(ALERT_RETRY_MAX_SECS);
-                            consecutive_failures = 0;
                         }
                     }
                 }
@@ -919,7 +950,11 @@ impl AlertDispatcher {
     }
 
     async fn enqueue(&self, msg: String, sev: Severity) {
-        self.state.lock().await.enqueue(msg, sev);
+        self.enqueue_for_incident(msg, sev, None).await;
+    }
+
+    async fn enqueue_for_incident(&self, msg: String, sev: Severity, incident_key: Option<String>) {
+        self.state.lock().await.enqueue(msg, sev, incident_key);
         self.notify.notify_one();
     }
 }
@@ -1519,24 +1554,50 @@ mod tests {
     }
 
     #[test]
-    fn alert_queue_rotates_failing_head_and_drops_after_max_attempts() {
+    fn alert_queue_retains_transient_failures_drops_permanent_and_supersedes_stale_transitions() {
         let mut q = AlertQueueState::default();
-        q.enqueue("poison-alert".to_string(), Severity::Warning);
-        q.enqueue("healthy-alert".to_string(), Severity::Critical);
+        q.enqueue(
+            "Service down: nginx".to_string(),
+            Severity::Critical,
+            Some("service:SystemdUnit:nginx".to_string()),
+        );
+        q.enqueue(
+            "Unrelated disk warning".to_string(),
+            Severity::Warning,
+            None,
+        );
 
-        let poison_id = q.items.front().expect("head").id;
-        assert!(!q.record_failure_and_rotate(poison_id));
-        // Next alert moves to front immediately instead of being head-of-line blocked.
-        let next = q.items.front().expect("next").clone();
-        assert_eq!(next.msg, "healthy-alert");
+        // Transient failures rotate to the back and are retained beyond 12 retries.
+        let down_id = q.items.front().expect("down").id;
+        assert!(!q.record_failure(down_id, false));
+        let next = q.items.front().expect("unrelated").clone();
+        assert_eq!(next.msg, "Unrelated disk warning");
         q.complete_delivered(next.id);
 
-        // Repeated failures eventually drop the poison alert.
-        let mut dropped = false;
-        for _ in 1..MAX_ALERT_ATTEMPTS {
-            dropped = q.record_failure_and_rotate(poison_id);
+        for _ in 0..20 {
+            assert!(
+                !q.record_failure(down_id, false),
+                "transient failure must retain alert for retry after connectivity returns"
+            );
         }
-        assert!(dropped, "poison alert must drop after MAX_ALERT_ATTEMPTS");
+        assert_eq!(q.items.len(), 1);
+
+        // Recovery for the same incident supersedes the unsent Down alert so Down can never
+        // be delivered after Recovery.
+        q.enqueue(
+            "Service recovered: nginx".to_string(),
+            Severity::Info,
+            Some("service:SystemdUnit:nginx".to_string()),
+        );
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(
+            q.items.front().expect("rec").msg,
+            "Service recovered: nginx"
+        );
+
+        // Confirmed permanent rejection drops the alert immediately.
+        let rec_id = q.items.front().expect("rec").id;
+        assert!(q.record_failure(rec_id, true));
         assert!(q.items.is_empty());
     }
 }
