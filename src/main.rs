@@ -29,12 +29,16 @@ fn init_logging() {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let initial_cli = Cli::parse();
     // Do NOT mutate process environment from `.env` before `watch`, so wrapped commands
-    // never inherit `.env` secrets. `handle_watch` reads `.env` in memory only for `--notify`.
-    if !matches!(cli.command, Some(SubCommand::Watch { .. })) {
+    // never inherit `.env` secrets. For all other commands, load `.env` and re-parse CLI
+    // defaults so `.env`-backed `AUTOBUDDY_CONFIG` and `RUST_LOG` still take effect.
+    let cli = if matches!(initial_cli.command, Some(SubCommand::Watch { .. })) {
+        initial_cli
+    } else {
         dotenvy::dotenv().ok();
-    }
+        Cli::parse()
+    };
     init_logging();
 
     match dispatch(cli).await {

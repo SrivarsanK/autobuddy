@@ -118,9 +118,14 @@ impl AlertEngine {
             }
             Event::DangerousCommand { raw, cwd, blocked } => {
                 let action = if *blocked { "blocked" } else { "detected" };
+                let msg = if cwd.as_os_str().is_empty() {
+                    format!("Dangerous command {action}: {raw}")
+                } else {
+                    format!("Dangerous command {action} in {}: {raw}", cwd.display())
+                };
                 (
                     format!("dangerous_cmd:{raw}"),
-                    format!("Dangerous command {action} in {}: {raw}", cwd.display()),
+                    msg,
                     Severity::Critical,
                     false,
                 )

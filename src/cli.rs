@@ -93,12 +93,15 @@ pub enum SubCommand {
     },
     /// Wrap a command, stream output, check dangerous rules, and optionally alert Telegram on completion.
     Watch {
-        /// Send Telegram notification when the command completes (requires Telegram credentials).
+        /// Send minimal Telegram summary on failure (program name, exit code, duration; no args, cwd, or output unless --notify-include-output is set).
         #[arg(long)]
         notify: bool,
         /// Also notify on exit code 0 when --notify is enabled (default: failures only).
         #[arg(long)]
         notify_on_success: bool,
+        /// Include command arguments, working directory (on block), and command output tail in Telegram --notify alerts (may expose sensitive job data).
+        #[arg(long)]
+        notify_include_output: bool,
         /// Optional wall-clock timeout in seconds before terminating the child process.
         #[arg(long)]
         timeout: Option<u64>,
@@ -123,9 +126,20 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         SubCommand::Watch {
             notify,
             notify_on_success,
+            notify_include_output,
             timeout,
             cmd,
-        } => handle_watch(&cli.config, notify, notify_on_success, timeout, &cmd).await,
+        } => {
+            handle_watch(
+                &cli.config,
+                notify,
+                notify_on_success,
+                notify_include_output,
+                timeout,
+                &cmd,
+            )
+            .await
+        }
         SubCommand::Run { dry_run } => handle_run(&cli.config, dry_run).await,
     }
 }
@@ -361,6 +375,7 @@ async fn handle_watch(
     config_path: &Path,
     notify: bool,
     notify_on_success: bool,
+    notify_include_output: bool,
     timeout_secs: Option<u64>,
     cmd: &[String],
 ) -> anyhow::Result<i32> {
@@ -394,23 +409,18 @@ async fn handle_watch(
             && let Some(chat_id) = config.telegram.primary_chat_id()
         {
             let bot = TelegramBot::new(&config.telegram.bot_token, chat_id);
-            let mut alert_engine = AlertEngine::new(config.thresholds.clone(), BuddyMode::Chatty);
-            let event = if let Some(rule) = &result.blocked_by_rule {
-                Event::DangerousCommand {
-                    raw: format!("{} (rule: {rule})", result.command_display),
-                    cwd: std::env::current_dir().unwrap_or_default(),
-                    blocked: true,
-                }
+            let cwd = if notify_include_output {
+                std::env::current_dir().unwrap_or_default()
             } else {
-                Event::CommandFinished {
-                    command: result.command_display.clone(),
-                    exit_code: result.exit_code,
-                    duration_secs: result.duration_secs,
-                    log_tail: result.log_tail.clone(),
-                }
+                PathBuf::new()
             };
-            if let Some((msg, sev)) = alert_engine.process(&event)
-                && let Err(err) = bot.send_alert(&msg, sev).await
+            if let Some((msg, sev)) = build_watch_notification(
+                program,
+                &result,
+                &cwd,
+                notify_include_output,
+                &config.thresholds,
+            ) && let Err(err) = bot.send_alert(&msg, sev).await
             {
                 warn!(error = %err, "Failed to deliver Telegram notification for watch command");
             }
@@ -422,6 +432,63 @@ async fn handle_watch(
     }
 
     Ok(result.exit_code)
+}
+
+fn build_watch_notification(
+    program: &str,
+    result: &crate::watch_cmd::WatchResult,
+    cwd: &Path,
+    include_output: bool,
+    thresholds: &crate::config::Thresholds,
+) -> Option<(String, Severity)> {
+    let program_name = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(program);
+
+    let mut alert_engine = AlertEngine::new(thresholds.clone(), BuddyMode::Chatty);
+    let event = if let Some(rule) = &result.blocked_by_rule {
+        if include_output {
+            Event::DangerousCommand {
+                raw: format!("{} (rule: {rule})", result.command_display),
+                cwd: cwd.to_path_buf(),
+                blocked: true,
+            }
+        } else {
+            Event::DangerousCommand {
+                raw: format!("{program_name} (matched rule: {rule}; args and cwd omitted)"),
+                cwd: PathBuf::new(),
+                blocked: true,
+            }
+        }
+    } else if include_output {
+        Event::CommandFinished {
+            command: result.command_display.clone(),
+            exit_code: result.exit_code,
+            duration_secs: result.duration_secs,
+            log_tail: result.log_tail.clone(),
+        }
+    } else {
+        Event::CommandFinished {
+            command: program_name.to_string(),
+            exit_code: result.exit_code,
+            duration_secs: result.duration_secs,
+            log_tail: String::new(),
+        }
+    };
+
+    let (mut msg, sev) = alert_engine.process(&event)?;
+    // Even in minimal privacy-preserving mode, append the static curated diagnostic hint
+    // (which contains zero raw job output) if the failure matched a known signature.
+    if !include_output
+        && result.blocked_by_rule.is_none()
+        && result.exit_code != 0
+        && let Some(hint) = result.hint
+    {
+        msg.push_str(&format!("\n\nHint: {hint}"));
+    }
+    Some((msg, sev))
 }
 
 async fn handle_run(config_path: &Path, dry_run: bool) -> anyhow::Result<i32> {
@@ -1319,5 +1386,71 @@ mod tests {
             0,
             "recovery must cancel pending Unknown re-checks and prevent restarts"
         );
+    }
+
+    #[test]
+    fn watch_notify_omits_args_cwd_and_output_unless_explicitly_opted_in() {
+        let thresholds = crate::config::Thresholds::default();
+        let failed = crate::watch_cmd::WatchResult {
+            command_display: "/usr/bin/curl --header 'Authorization: Bearer SECRET_ARG'"
+                .to_string(),
+            exit_code: 22,
+            duration_secs: 4,
+            timed_out: false,
+            blocked_by_rule: None,
+            log_tail: "DB_PASSWORD=super-secret-output\nPermission denied".to_string(),
+            hint: Some(
+                "Permission denied. Check file ownership, mode bits, or service user privileges.",
+            ),
+        };
+
+        let (minimal_msg, sev) = build_watch_notification(
+            "/usr/bin/curl",
+            &failed,
+            Path::new("/srv/private-tenant"),
+            false,
+            &thresholds,
+        )
+        .expect("minimal notification");
+        assert_eq!(sev, Severity::Critical);
+        assert!(minimal_msg.contains("curl"));
+        assert!(minimal_msg.contains("exit 22"));
+        assert!(minimal_msg.contains("Permission denied."));
+        assert!(!minimal_msg.contains("SECRET_ARG"));
+        assert!(!minimal_msg.contains("super-secret-output"));
+        assert!(!minimal_msg.contains("private-tenant"));
+
+        let (verbose_msg, _) = build_watch_notification(
+            "/usr/bin/curl",
+            &failed,
+            Path::new("/srv/private-tenant"),
+            true,
+            &thresholds,
+        )
+        .expect("opt-in verbose notification");
+        assert!(verbose_msg.contains("SECRET_ARG"));
+        assert!(verbose_msg.contains("super-secret-output"));
+
+        let blocked = crate::watch_cmd::WatchResult {
+            command_display: "rm -rf /srv/private-tenant/data".to_string(),
+            exit_code: 126,
+            duration_secs: 0,
+            timed_out: false,
+            blocked_by_rule: Some("rm -rf".to_string()),
+            log_tail: String::new(),
+            hint: None,
+        };
+        let (blocked_minimal, _) = build_watch_notification(
+            "rm",
+            &blocked,
+            Path::new("/srv/private-tenant"),
+            false,
+            &thresholds,
+        )
+        .expect("minimal blocked notification");
+        assert!(blocked_minimal.contains("rm"));
+        assert!(blocked_minimal.contains("rm -rf"));
+        assert!(!blocked_minimal.contains("private-tenant"));
+        assert!(!blocked_minimal.contains("/srv/private-tenant/data"));
     }
 }

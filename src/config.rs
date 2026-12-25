@@ -376,7 +376,9 @@ impl Config {
 
     /// Loads config for `autobuddy watch` without mutating process environment variables.
     /// When `load_outbound_secrets` is false, credentials are not overlaid at all.
-    /// When true (`--notify`), process env is checked first with an in-memory `.env` fallback.
+    /// When true (`--notify`), process env is checked first with an in-memory dotenv fallback
+    /// using `dotenvy::dotenv_iter()` (supporting parent-directory `.env` discovery and
+    /// dotenv syntax such as `export KEY=...` without modifying the process environment).
     pub fn load_for_watch<P: AsRef<Path>>(
         path: P,
         load_outbound_secrets: bool,
@@ -390,12 +392,12 @@ impl Config {
             };
         }
 
-        let dotenv_path = Path::new(".env");
-        let dotenv_vars = if dotenv_path.exists() {
-            parse_env_file(dotenv_path).unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let dotenv_vars: HashMap<String, String> = dotenvy::dotenv_iter()
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .collect();
         let lookup = |key: &str| {
             std::env::var(key)
                 .ok()

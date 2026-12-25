@@ -334,20 +334,20 @@ fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
 fn files_differ_by_sample(
     open_file: &mut File,
     candidate: &mut File,
-    mut open_len: u64,
-    mut cand_len: u64,
+    open_len: u64,
+    cand_len: u64,
     restore_offset: u64,
 ) -> std::io::Result<bool> {
-    // Re-read metadata once if lengths differ to avoid false rotation positives when
-    // the same file is actively appended to between the two metadata calls.
-    if open_len != cand_len {
-        open_len = open_file.metadata()?.len();
-        cand_len = candidate.metadata()?.len();
+    // If the retained handle is still at 0 bytes while the path has data, switching at
+    // offset 0 cannot replay any historical records.
+    if open_len == 0 {
+        return Ok(cand_len > 0);
     }
-    if open_len != cand_len {
-        return Ok(true);
-    }
-    let sample_len = open_len.min(4096) as usize;
+
+    // Compare immutable content slices inside `0..min(open_len, cand_len)` so concurrent
+    // appends to the SAME open file never trigger a false rotation/replay.
+    let shared_len = open_len.min(cand_len);
+    let sample_len = shared_len.min(4096) as usize;
     if sample_len == 0 {
         return Ok(false);
     }
@@ -360,8 +360,8 @@ fn files_differ_by_sample(
     candidate.read_exact(&mut cand_prefix)?;
 
     let mut differs = open_prefix != cand_prefix;
-    if !differs && open_len > 4096 {
-        let tail_start = open_len - sample_len as u64;
+    if !differs && shared_len > 4096 {
+        let tail_start = shared_len - sample_len as u64;
         let mut open_tail = vec![0u8; sample_len];
         let mut cand_tail = vec![0u8; sample_len];
         open_file.seek(SeekFrom::Start(tail_start))?;

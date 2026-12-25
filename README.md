@@ -13,7 +13,7 @@
 - **Non-Destructive SSH Log Tailer:** Rotation- and truncation-aware reader for `/var/log/auth.log` using safe regex matching, retaining an open file handle across logrotate renames and buffering partial lines across polls. Never modifies or deletes log files.
 - **Allowlisted Self-Healing with Circuit Breaker:** `auto_heal` defaults to `false`. Both auto-heal and `/heal <pin> <unit>` enforce strict unit-name validation (`^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$`), an explicit `healer.allowed_heal_units` allowlist, async non-blocking execution with timeouts, exponential backoff, max-restarts circuit breaker, automatic deferred retry after cooldown expiry, and atomic fail-closed state persistence across daemon restarts.
 - **Hardened Telegram Control Plane:** Strict `allowed_chat_ids` allowlist drops every unauthorized chat silently, Master PIN verification uses constant-time SHA-256 comparison (`subtle`) with 5-attempt brute-force lockout, secrets and env-only chat grants are never written back to `autobuddy.toml`, mode changes preserve operator edits on disk, outbound alerts are bounded to Telegram's 4096-character limit, and dynamic MarkdownV2 output is escaped cleanly.
-- **Command Wrapper (`autobuddy watch -- <cmd>`):** Wraps long builds, backups, or scripts with dangerous-command rules, raw-byte streaming (non-UTF-8 safe, bounded memory even without newlines), process-tree termination on `--timeout`, exit-code preservation, error diagnosis hints, and optional Telegram alerting.
+- **Command Wrapper (`autobuddy watch -- <cmd>`):** Wraps long builds, backups, or scripts with dangerous-command rules, scrubbed Autobuddy credentials in child environments, raw-byte streaming (non-UTF-8 safe, bounded memory even without newlines), process-tree termination on `--timeout`, exit-code preservation, error diagnosis hints, and privacy-preserving `--notify` Telegram summaries (omits args, working directory, and output tail unless `--notify-include-output` is passed).
 
 ## Security Model
 
@@ -72,6 +72,7 @@ autobuddy run --dry-run --config autobuddy.toml
 
 # Wrap any build or operational command
 autobuddy watch -- cargo test
+# Minimal failure summary (program name, exit code, duration; pass --notify-include-output to include args/tail)
 autobuddy watch --notify --timeout 1800 -- ./scripts/backup.sh
 ```
 

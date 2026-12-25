@@ -7,6 +7,8 @@ CONFIG_DIR="/etc/autobuddy"
 CONFIG_FILE="${CONFIG_DIR}/autobuddy.toml"
 ENV_FILE="${CONFIG_DIR}/autobuddy.env"
 SERVICE_FILE="/etc/systemd/system/autobuddy.service"
+DROPIN_DIR="/etc/systemd/system/autobuddy.service.d"
+MIGRATED_DROPIN="${DROPIN_DIR}/90-migrated-env.conf"
 ROLLBACK_DIR="/var/lib/autobuddy/install-rollback"
 ROLLBACK_META="${ROLLBACK_DIR}/state.env"
 FROM_SOURCE=false
@@ -14,14 +16,36 @@ ROLLBACK_ONLY=false
 VERSION="latest"
 TMP_DIR=""
 WAS_ACTIVE=false
-CUTOVER_STARTED=false
+ROLLBACK_ARMED=false
+INSTALL_COMMITTED=false
 
-cleanup() {
+cleanup_tmp() {
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT
+
+on_exit() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [[ "$ROLLBACK_ARMED" == "true" && "$INSTALL_COMMITTED" != "true" ]]; then
+    restore_from_durable_backup || true
+  fi
+  cleanup_tmp
+  exit "$rc"
+}
+
+on_signal() {
+  trap - EXIT INT TERM
+  if [[ "$ROLLBACK_ARMED" == "true" && "$INSTALL_COMMITTED" != "true" ]]; then
+    restore_from_durable_backup || true
+  fi
+  cleanup_tmp
+  exit 130
+}
+
+trap on_exit EXIT
+trap on_signal INT TERM
 
 for arg in "$@"; do
   case "$arg" in
@@ -42,6 +66,16 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 1
 fi
 
+write_migrated_env_dropin() {
+  sudo install -d -m 0755 "$DROPIN_DIR" || return 1
+  sudo tee "${MIGRATED_DROPIN}.tmp" > /dev/null <<EOF || return 1
+[Service]
+EnvironmentFile=-${ENV_FILE}
+EOF
+  sudo chmod 0644 "${MIGRATED_DROPIN}.tmp" || return 1
+  sudo mv -f "${MIGRATED_DROPIN}.tmp" "$MIGRATED_DROPIN" || return 1
+}
+
 restore_from_durable_backup() {
   local rc=0
   if ! sudo test -f "$ROLLBACK_META"; then
@@ -49,18 +83,85 @@ restore_from_durable_backup() {
     return 1
   fi
 
-  local old_bin_kind="none" old_bin_link="" old_unit_kind="none" old_unit_link="" old_was_active="false"
+  local meta_content
+  if ! meta_content="$(sudo cat "$ROLLBACK_META")"; then
+    echo "Error: failed to read durable rollback metadata at ${ROLLBACK_META}; aborting rollback without modifying installed files." >&2
+    return 1
+  fi
+
+  local old_bin_kind="" old_bin_link="" old_unit_kind="" old_unit_link="" old_was_active=""
+  local has_bin_kind=false has_unit_kind=false has_was_active=false
   while IFS='=' read -r key val; do
     case "$key" in
-      OLD_BIN_KIND) old_bin_kind="$val" ;;
+      OLD_BIN_KIND) old_bin_kind="$val"; has_bin_kind=true ;;
       OLD_BIN_LINK) old_bin_link="$val" ;;
-      OLD_UNIT_KIND) old_unit_kind="$val" ;;
+      OLD_UNIT_KIND) old_unit_kind="$val"; has_unit_kind=true ;;
       OLD_UNIT_LINK) old_unit_link="$val" ;;
-      WAS_ACTIVE) old_was_active="$val" ;;
+      WAS_ACTIVE) old_was_active="$val"; has_was_active=true ;;
     esac
-  done < <(sudo cat "$ROLLBACK_META")
+  done <<< "$meta_content"
+
+  # Validate metadata completeness and backup integrity BEFORE modifying any installed artifact.
+  if [[ "$has_bin_kind" != "true" || "$has_unit_kind" != "true" || "$has_was_active" != "true" ]]; then
+    echo "Error: incomplete rollback metadata at ${ROLLBACK_META}; aborting rollback." >&2
+    return 1
+  fi
+  case "$old_bin_kind" in
+    none) ;;
+    symlink)
+      if [[ -z "$old_bin_link" ]]; then
+        echo "Error: missing OLD_BIN_LINK in ${ROLLBACK_META}; aborting rollback." >&2
+        return 1
+      fi
+      ;;
+    file)
+      if ! sudo test -f "${ROLLBACK_DIR}/autobuddy"; then
+        echo "Error: missing backup binary at ${ROLLBACK_DIR}/autobuddy; aborting rollback." >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "Error: invalid OLD_BIN_KIND='${old_bin_kind}' in ${ROLLBACK_META}; aborting rollback." >&2
+      return 1
+      ;;
+  esac
+  case "$old_unit_kind" in
+    none) ;;
+    symlink)
+      if [[ -z "$old_unit_link" ]]; then
+        echo "Error: missing OLD_UNIT_LINK in ${ROLLBACK_META}; aborting rollback." >&2
+        return 1
+      fi
+      ;;
+    file)
+      if ! sudo test -f "${ROLLBACK_DIR}/autobuddy.service"; then
+        echo "Error: missing backup unit at ${ROLLBACK_DIR}/autobuddy.service; aborting rollback." >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "Error: invalid OLD_UNIT_KIND='${old_unit_kind}' in ${ROLLBACK_META}; aborting rollback." >&2
+      return 1
+      ;;
+  esac
+  case "$old_was_active" in
+    true|false) ;;
+    *)
+      echo "Error: invalid WAS_ACTIVE='${old_was_active}' in ${ROLLBACK_META}; aborting rollback." >&2
+      return 1
+      ;;
+  esac
 
   echo "Rolling back autobuddy installation from durable record ${ROLLBACK_DIR}..." >&2
+
+  # Stop any currently running replacement daemon before restoring predecessor files so
+  # `systemctl start` below actually launches the restored binary and unit.
+  if systemctl is-active --quiet autobuddy 2>/dev/null; then
+    if ! sudo systemctl stop autobuddy; then
+      echo "Error: failed to stop running autobuddy service before rollback; aborting." >&2
+      return 1
+    fi
+  fi
 
   # Restore unit and reload systemd BEFORE restoring binary so systemd always holds
   # the unit definition matching the restored binary.
@@ -82,6 +183,21 @@ restore_from_durable_backup() {
       sudo rm -f "$SERVICE_FILE" || rc=1
       ;;
   esac
+
+  # Ensure a restored legacy unit without `EnvironmentFile=` receives migrated credentials
+  # from `autobuddy.env` via a systemd drop-in, without ever restoring plaintext secrets to TOML.
+  if [[ "$rc" -eq 0 && "$old_unit_kind" != "none" && "$old_unit_link" != "/dev/null" ]] \
+    && sudo test -f "$SERVICE_FILE" \
+    && sudo test -f "$ENV_FILE" \
+    && ! sudo grep -Eq '^[[:space:]]*EnvironmentFile=.*autobuddy\.env' "$SERVICE_FILE"; then
+    if ! write_migrated_env_dropin; then
+      echo "Error: failed to write legacy EnvironmentFile drop-in ${MIGRATED_DROPIN}" >&2
+      rc=1
+    fi
+  elif [[ "$old_unit_kind" == "none" || "$old_unit_link" == "/dev/null" ]]; then
+    sudo rm -f "$MIGRATED_DROPIN" || true
+    sudo rmdir "$DROPIN_DIR" 2>/dev/null || true
+  fi
 
   if ! sudo systemctl daemon-reload; then
     echo "Error: failed to reload systemd during rollback" >&2
@@ -107,9 +223,9 @@ restore_from_durable_backup() {
       ;;
   esac
 
-  sudo rm -f "${SERVICE_FILE}.new" "${INSTALL_BIN}.new" "${SERVICE_FILE}.rollback" "${INSTALL_BIN}.rollback"
+  sudo rm -f "${SERVICE_FILE}.new" "${INSTALL_BIN}.new" "${SERVICE_FILE}.rollback" "${INSTALL_BIN}.rollback" "${MIGRATED_DROPIN}.tmp"
 
-  if [[ "$old_was_active" == "true" && "$old_unit_link" != "/dev/null" ]]; then
+  if [[ "$rc" -eq 0 && "$old_was_active" == "true" && "$old_unit_link" != "/dev/null" ]]; then
     if ! sudo systemctl start autobuddy; then
       echo "Error: failed to restart previous autobuddy service during rollback" >&2
       rc=1
@@ -287,39 +403,14 @@ EOF
   echo "Wrote restricted secrets file (mode 0600) to ${ENV_FILE}"
 fi
 
-# Quiesce any running legacy autobuddy daemon BEFORE validating migrated config so an old
-# daemon cannot rewrite plaintext secrets back into autobuddy.toml after validation passes.
+# Persist a durable recovery record (including active service state) BEFORE stopping
+# the running daemon or modifying installed artifacts, so even SIGKILL right after stop
+# preserves the obligation to restart the monitor on the next run.
+echo "Recording durable rollback snapshot at ${ROLLBACK_DIR}..."
 if systemctl is-active --quiet autobuddy 2>/dev/null; then
   WAS_ACTIVE=true
-  echo "Stopping active autobuddy service before validation and cutover..."
-  sudo systemctl stop autobuddy
 fi
 
-restart_if_quiesced() {
-  if [[ "$WAS_ACTIVE" == "true" && "$CUTOVER_STARTED" == "false" ]]; then
-    echo "Restarting previously active autobuddy service after pre-cutover abort..." >&2
-    sudo systemctl start autobuddy || true
-  fi
-}
-
-trap 'restart_if_quiesced; cleanup; exit 130' INT TERM
-
-# Re-check after quiescing the old writer, then validate staged binary + config + env.
-if ! check_no_plaintext_secrets; then
-  echo "Old daemon wrote plaintext secrets to ${CONFIG_FILE} before stopping; remove them and re-run." >&2
-  restart_if_quiesced
-  exit 1
-fi
-
-echo "Validating staged binary and configuration (pure data env-file parse, no shell eval)..."
-if ! sudo "$STAGED_BIN" validate --config "$CONFIG_FILE" --env-file "$ENV_FILE" --require-telegram; then
-  restart_if_quiesced
-  exit 1
-fi
-
-# Persist a durable recovery record on disk BEFORE mutating system files so even an
-# untrappable interruption (SIGKILL or power loss) can be rolled back cleanly on the next run.
-echo "Recording durable rollback snapshot at ${ROLLBACK_DIR}..."
 sudo rm -rf "$ROLLBACK_DIR"
 sudo install -d -m 0700 "$ROLLBACK_DIR"
 
@@ -354,38 +445,48 @@ sudo chmod 0600 "${ROLLBACK_META}.tmp"
 sudo mv -f "${ROLLBACK_META}.tmp" "$ROLLBACK_META"
 sync
 
-CUTOVER_STARTED=true
-trap 'restore_from_durable_backup || true; cleanup; exit 130' INT TERM
+# Arm EXIT/INT/TERM rollback handler before quiescing the daemon so any subsequent
+# ordinary failure or signal cleanly restores artifacts and restarts the service.
+ROLLBACK_ARMED=true
+
+# Quiesce any running legacy autobuddy daemon BEFORE validating migrated config so an old
+# daemon cannot rewrite plaintext secrets back into autobuddy.toml after validation passes.
+if [[ "$WAS_ACTIVE" == "true" ]]; then
+  echo "Stopping active autobuddy service before validation and cutover..."
+  sudo systemctl stop autobuddy
+fi
+
+# Re-check after quiescing the old writer, then validate staged binary + config + env.
+if ! check_no_plaintext_secrets; then
+  echo "Old daemon wrote plaintext secrets to ${CONFIG_FILE} before stopping; remove them and re-run." >&2
+  exit 1
+fi
+
+echo "Validating staged binary and configuration (pure data env-file parse, no shell eval)..."
+sudo "$STAGED_BIN" validate --config "$CONFIG_FILE" --env-file "$ENV_FILE" --require-telegram
 
 # Cutover order: install unit file + reload systemd BEFORE replacing the binary so
 # systemd never holds the old loaded unit (missing EnvironmentFile=) with the new binary.
 echo "Installing validated systemd unit and binary..."
-activate_install() {
-  sudo install -m 0644 "$STAGED_SERVICE" "${SERVICE_FILE}.new" \
-    && sudo mv -f "${SERVICE_FILE}.new" "$SERVICE_FILE" \
-    && sudo systemctl daemon-reload \
-    && sudo install -m 0755 "$STAGED_BIN" "${INSTALL_BIN}.new" \
-    && sudo mv -f "${INSTALL_BIN}.new" "$INSTALL_BIN" \
-    && sudo systemctl enable autobuddy
-}
-
-if ! activate_install; then
-  sudo rm -f "${SERVICE_FILE}.new" "${INSTALL_BIN}.new"
-  restore_from_durable_backup || true
-  exit 1
-fi
+sudo install -m 0644 "$STAGED_SERVICE" "${SERVICE_FILE}.new"
+sudo mv -f "${SERVICE_FILE}.new" "$SERVICE_FILE"
+sudo rm -f "$MIGRATED_DROPIN"
+sudo rmdir "$DROPIN_DIR" 2>/dev/null || true
+sudo systemctl daemon-reload
+sudo install -m 0755 "$STAGED_BIN" "${INSTALL_BIN}.new"
+sudo mv -f "${INSTALL_BIN}.new" "$INSTALL_BIN"
+sudo systemctl enable autobuddy
 
 if [[ "$WAS_ACTIVE" == "true" ]]; then
   echo "Restarting autobuddy service..."
-  if ! sudo systemctl start autobuddy; then
-    restore_from_durable_backup || true
-    exit 1
-  fi
+  sudo systemctl start autobuddy
 fi
 
 # Commit transaction by clearing durable rollback snapshot.
-sudo rm -rf "$ROLLBACK_DIR"
-trap cleanup EXIT INT TERM
+INSTALL_COMMITTED=true
+if ! sudo rm -rf "$ROLLBACK_DIR"; then
+  echo "Warning: installation succeeded, but failed to remove ${ROLLBACK_DIR}; remove it before re-running." >&2
+fi
 
 echo "Installation complete."
 if [[ "$WAS_ACTIVE" == "true" ]]; then

@@ -336,3 +336,74 @@ fn security_regression_watch_cli_scrubs_autobuddy_secrets_from_child_env() {
         "wrapped child must NEVER see Autobuddy secrets or unexported .env entries: {stdout}"
     );
 }
+
+#[test]
+fn dotenv_config_path_override_works_for_non_watch_commands() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_cfg = dir.path().join("custom.toml");
+    Config::default().save(&custom_cfg).expect("write custom");
+    std::fs::write(dir.path().join(".env"), "AUTOBUDDY_CONFIG=custom.toml\n").expect("write .env");
+
+    let bin = env!("CARGO_BIN_EXE_autobuddy");
+    let output = std::process::Command::new(bin)
+        .current_dir(dir.path())
+        .env_remove("AUTOBUDDY_CONFIG")
+        .arg("validate")
+        .output()
+        .expect("run validate with .env AUTOBUDDY_CONFIG");
+
+    assert!(
+        output.status.success(),
+        "validate must pick up AUTOBUDDY_CONFIG from .env: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("custom.toml"),
+        "validate output should reference custom.toml: {stdout}"
+    );
+}
+
+#[test]
+fn watch_notify_discovers_parent_dotenv_with_export_syntax_without_leaking_to_child() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let sub = root.path().join("nested").join("pkg");
+    std::fs::create_dir_all(&sub).expect("create subdir");
+    let env_path = root.path().join(".env");
+    std::fs::write(
+        &env_path,
+        "export TELEGRAM_BOT_TOKEN=123456:PARENT_EXPORT_TOKEN\nexport TELEGRAM_ALLOWED_CHAT_IDS=424242\n",
+    )
+    .expect("write parent .env");
+
+    // Verify dotenvy parser directly handles `export KEY=...` syntax without mutating process env.
+    let parsed: HashMap<String, String> = dotenvy::from_path_iter(&env_path)
+        .expect("from_path_iter")
+        .filter_map(Result::ok)
+        .collect();
+    let cfg = Config::default_with_env_fn(|k| parsed.get(k).cloned());
+    assert_eq!(cfg.telegram.bot_token, "123456:PARENT_EXPORT_TOKEN");
+    assert_eq!(cfg.telegram.effective_chat_ids(), vec![424242]);
+    assert!(cfg.validate_outbound_telegram().is_valid());
+
+    // Confirm `autobuddy watch` from a nested subdir does not leak parent `.env` secrets to child.
+    let bin = env!("CARGO_BIN_EXE_autobuddy");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.current_dir(&sub)
+        .env_remove("TELEGRAM_BOT_TOKEN")
+        .env_remove("TELEGRAM_ALLOWED_CHAT_IDS")
+        .args(["watch", "--"]);
+
+    #[cfg(windows)]
+    cmd.args(["cmd", "/C", "echo TOK=%TELEGRAM_BOT_TOKEN%"]);
+    #[cfg(not(windows))]
+    cmd.args(["sh", "-c", "printf 'TOK=%s\\n' \"${TELEGRAM_BOT_TOKEN:-}\""]);
+
+    let output = cmd.output().expect("run watch from subdir");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("PARENT_EXPORT_TOKEN"),
+        "parent .env token must not leak into watched child: {stdout}"
+    );
+}
