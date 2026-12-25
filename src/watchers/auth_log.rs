@@ -11,6 +11,8 @@ use tracing::{debug, info, warn};
 
 const READ_CHUNK_BYTES: usize = 8192;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
+/// Bounded prefix window verified on each poll to detect copytruncate+regrowth without
+/// rereading the entire log (syslog/auth.log entries carry timestamps inside the first 512 bytes).
 const CHECKPOINT_BYTES: usize = 512;
 
 static SSH_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -159,16 +161,25 @@ impl LogTailer {
             self.prefix_checkpoint.clear();
             self.open_identity = None;
 
-            match File::open(&self.path) {
-                Ok(mut fresh) => {
-                    let fresh_meta = fresh.metadata()?;
-                    self.open_identity = Some(file_identity(&fresh_meta));
-                    read_available_lines(
-                        &mut fresh,
-                        &mut self.offset,
-                        &mut self.pending,
-                        &mut lines,
-                    )?;
+            match File::open(&self.path).and_then(|mut fresh| {
+                let fresh_meta = fresh.metadata()?;
+                let identity = file_identity(&fresh_meta);
+                let mut fresh_offset = 0u64;
+                let mut fresh_pending = Vec::new();
+                let mut fresh_lines = Vec::new();
+                read_available_lines(
+                    &mut fresh,
+                    &mut fresh_offset,
+                    &mut fresh_pending,
+                    &mut fresh_lines,
+                )?;
+                Ok((fresh, identity, fresh_offset, fresh_pending, fresh_lines))
+            }) {
+                Ok((mut fresh, identity, fresh_offset, fresh_pending, mut fresh_lines)) => {
+                    self.open_identity = Some(identity);
+                    self.offset = fresh_offset;
+                    self.pending = fresh_pending;
+                    lines.append(&mut fresh_lines);
                     refresh_prefix_checkpoint(
                         &mut fresh,
                         &self.path,
@@ -184,7 +195,7 @@ impl LogTailer {
                         warn!(
                             path = %self.path.display(),
                             error = %err,
-                            "Failed opening replacement log after draining old records; delivering collected lines"
+                            "Failed opening or reading replacement log after draining old records; delivering collected lines"
                         );
                         return Ok(lines);
                     }
@@ -267,15 +278,17 @@ impl LogTailer {
                 {
                     true
                 } else if let Some(ref mut open_file) = self.file {
-                    match File::open(&self.path) {
-                        Ok(mut candidate) => {
-                            let cand_meta = candidate.metadata()?;
-                            let differs = files_differ_by_sample(
-                                open_file,
-                                &mut candidate,
-                                cand_meta.len(),
-                                self.offset,
-                            )?;
+                    match File::open(&self.path).and_then(|mut candidate| {
+                        let cand_meta = candidate.metadata()?;
+                        let differs = files_differ_by_sample(
+                            open_file,
+                            &mut candidate,
+                            cand_meta.len(),
+                            self.offset,
+                        )?;
+                        Ok((candidate, cand_meta, differs))
+                    }) {
+                        Ok((candidate, cand_meta, differs)) => {
                             if differs {
                                 preopened_replacement = Some((candidate, cand_meta));
                             }
@@ -326,17 +339,26 @@ impl LogTailer {
                     let meta = fresh.metadata()?;
                     Ok((fresh, meta))
                 }),
-            };
+            }
+            .and_then(|(mut fresh, fresh_meta)| {
+                let mut fresh_offset = 0u64;
+                let mut fresh_pending = Vec::new();
+                let mut fresh_lines = Vec::new();
+                read_available_lines(
+                    &mut fresh,
+                    &mut fresh_offset,
+                    &mut fresh_pending,
+                    &mut fresh_lines,
+                )?;
+                Ok((fresh, fresh_meta, fresh_offset, fresh_pending, fresh_lines))
+            });
 
             match open_res {
-                Ok((mut fresh, fresh_meta)) => {
+                Ok((mut fresh, fresh_meta, fresh_offset, fresh_pending, mut fresh_lines)) => {
                     self.last_created = fresh_meta.created().ok();
-                    read_available_lines(
-                        &mut fresh,
-                        &mut self.offset,
-                        &mut self.pending,
-                        &mut lines,
-                    )?;
+                    self.offset = fresh_offset;
+                    self.pending = fresh_pending;
+                    lines.append(&mut fresh_lines);
                     refresh_prefix_checkpoint(
                         &mut fresh,
                         &self.path,
@@ -352,7 +374,7 @@ impl LogTailer {
                         warn!(
                             path = %self.path.display(),
                             error = %err,
-                            "Failed opening replacement log after draining old records; delivering collected lines"
+                            "Failed opening or reading replacement log after draining old records; delivering collected lines"
                         );
                         return Ok(lines);
                     }

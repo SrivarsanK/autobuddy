@@ -198,7 +198,7 @@ restore_from_durable_backup() {
   cur_enable_state="$(systemctl is-enabled autobuddy 2>/dev/null || true)"
   if [[ "$old_enable_state" != "enabled" && "$cur_enable_state" == "enabled" ]]; then
     if ! sudo systemctl disable autobuddy >/dev/null 2>&1; then
-      echo "Error: failed to remove cutover boot-start enablement for autobuddy; aborting rollback before restoring unit so retry can finish cleanup." >&2
+      echo "Error: failed to remove cutover boot-start enablement for autobuddy; aborting rollback before restoring unit so retry can finish cleanup. Service remains stopped; resolve the systemctl error and re-run '$0 --rollback'." >&2
       return 1
     fi
   fi
