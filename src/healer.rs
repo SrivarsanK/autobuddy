@@ -212,6 +212,17 @@ impl<E: ServiceExecutor> Healer<E> {
         self.config.auto_heal
     }
 
+    /// Returns remaining seconds until the next restart attempt for `unit` is permitted
+    /// (at least 1s so deferred auto-heal timers always wake after backoff expiry).
+    pub fn remaining_backoff_secs(&self, unit: &str) -> u64 {
+        let now = current_unix_secs();
+        self.state
+            .units
+            .get(unit)
+            .map(|history| history.next_allowed_unix.saturating_sub(now).max(1))
+            .unwrap_or(1)
+    }
+
     /// Evaluates allowlist, backoff cooldown, and circuit breaker without blocking I/O.
     /// Records the attempt and persists cooldown state before returning `HealAdmission::Granted`.
     pub fn admit_heal(&mut self, unit: &str) -> HealAdmission {

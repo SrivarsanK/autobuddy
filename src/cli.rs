@@ -812,9 +812,12 @@ impl AlertQueueState {
                 .retain(|existing| existing.incident_key.as_deref() != Some(key.as_str()));
         }
         if self.items.len() >= MAX_ALERT_QUEUE {
-            // Prefer evicting the oldest non-Critical alert before dropping a Critical alert.
+            // Prefer evicting the oldest non-Critical alert; if all slots hold Critical alerts,
+            // never evict a Critical incident for a lower-severity Warning/Info message.
             if let Some(pos) = self.items.iter().position(|a| a.sev < Severity::Critical) {
                 self.items.remove(pos);
+            } else if sev < Severity::Critical {
+                return;
             } else {
                 self.items.pop_front();
             }
@@ -1085,6 +1088,9 @@ fn spawn_heal_task<E: ServiceExecutor + 'static>(
         let retry_delay_secs = if automatic {
             match &outcome {
                 HealOutcome::CoolingDown { retry_after_secs } => Some((*retry_after_secs).max(1)),
+                HealOutcome::RestartFailed { .. } | HealOutcome::RestartedUnstable { .. } => {
+                    Some(healer.lock().await.remaining_backoff_secs(&unit))
+                }
                 _ => None,
             }
         } else {
@@ -1637,5 +1643,142 @@ mod tests {
         let items = &alerts.state.lock().await.items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].incident_key.as_deref(), Some("http:api"));
+    }
+
+    #[test]
+    fn alert_queue_never_evicts_critical_incident_for_lower_severity_alert() {
+        let mut q = AlertQueueState::default();
+        for i in 0..MAX_ALERT_QUEUE {
+            q.enqueue(
+                format!("Critical outage #{i}"),
+                Severity::Critical,
+                Some(format!("service:SystemdUnit:svc-{i}")),
+            );
+        }
+        assert_eq!(q.items.len(), MAX_ALERT_QUEUE);
+
+        // Incoming Warning/Info must be dropped instead of evicting an undelivered Critical alert.
+        q.enqueue("SSH auth warning".to_string(), Severity::Warning, None);
+        q.enqueue("Info heartbeat".to_string(), Severity::Info, None);
+        assert_eq!(q.items.len(), MAX_ALERT_QUEUE);
+        assert!(q.items.iter().all(|item| item.sev == Severity::Critical));
+        assert_eq!(q.items[0].msg, "Critical outage #0");
+
+        // A newer Critical alert may still evict the oldest Critical alert.
+        q.enqueue(
+            "Critical outage newest".to_string(),
+            Severity::Critical,
+            Some("service:SystemdUnit:svc-newest".to_string()),
+        );
+        assert_eq!(q.items.len(), MAX_ALERT_QUEUE);
+        assert_eq!(q.items[0].msg, "Critical outage #1");
+        assert_eq!(q.items.back().expect("tail").msg, "Critical outage newest");
+    }
+
+    #[tokio::test]
+    async fn auto_heal_retries_after_transient_restart_failure_until_recovered() {
+        #[derive(Clone)]
+        struct FlakyRestartExecutor {
+            restart_results: Arc<std::sync::Mutex<VecDeque<crate::healer::ExecOutcome>>>,
+            restarts: Arc<AtomicUsize>,
+        }
+
+        impl ServiceExecutor for FlakyRestartExecutor {
+            fn restart_unit<'a>(
+                &'a self,
+                _unit: &'a str,
+                _timeout: Duration,
+            ) -> crate::healer::BoxFuture<'a, crate::healer::ExecOutcome> {
+                self.restarts.fetch_add(1, Ordering::SeqCst);
+                let res = self
+                    .restart_results
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .unwrap_or(crate::healer::ExecOutcome::Success);
+                Box::pin(async move { res })
+            }
+
+            fn unit_state<'a>(
+                &'a self,
+                _unit: &'a str,
+                _timeout: Duration,
+            ) -> crate::healer::BoxFuture<'a, UnitState> {
+                // Report Inactive before second attempt succeeds, Active once attempt #2 completes.
+                let attempts = self.restarts.load(Ordering::SeqCst);
+                let state = if attempts >= 2 {
+                    UnitState::Active
+                } else {
+                    UnitState::Inactive
+                };
+                Box::pin(async move { state })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let executor = FlakyRestartExecutor {
+            restart_results: Arc::new(std::sync::Mutex::new(VecDeque::from([
+                crate::healer::ExecOutcome::Failed {
+                    code: Some(1),
+                    stderr: "systemd temporarily busy".to_string(),
+                },
+                crate::healer::ExecOutcome::Success,
+            ]))),
+            restarts: Arc::clone(&restarts),
+        };
+        let healer_cfg = HealerConfig {
+            auto_heal: true,
+            allowed_heal_units: vec!["nginx.service".to_string()],
+            max_restarts: 3,
+            window_secs: 600,
+            base_backoff_secs: 1,
+            max_backoff_secs: 5,
+            command_timeout_secs: 5,
+            verify_delay_secs: 0,
+            state_path: Some(dir.path().join("healer-state.toml")),
+        };
+        let healer = Arc::new(Mutex::new(Healer::with_executor(healer_cfg, executor)));
+        let coordinator = Arc::new(Mutex::new(AutoHealCoordinator::default()));
+        let alerts = AlertDispatcher::recording();
+
+        let generation = coordinator.lock().await.on_service_down("nginx.service");
+        spawn_heal_task(
+            Arc::clone(&healer),
+            Arc::clone(&coordinator),
+            alerts.clone(),
+            "nginx.service".to_string(),
+            true,
+            Some(generation),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while restarts.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            2,
+            "auto-heal must schedule a backoff retry after RestartFailed and succeed on attempt #2"
+        );
+
+        let alert_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_verified = false;
+        while tokio::time::Instant::now() < alert_deadline {
+            let guard = alerts.state.lock().await;
+            if guard.items.iter().any(|item| {
+                item.msg
+                    .contains("Auto-heal succeeded for `nginx.service` (attempt #2)")
+            }) {
+                saw_verified = true;
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_verified,
+            "expected attempt #2 success alert after transient RestartFailed"
+        );
     }
 }
