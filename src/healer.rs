@@ -245,7 +245,7 @@ impl<E: ServiceExecutor> Healer<E> {
         let window_start = now_unix.saturating_sub(self.config.window_secs);
         let prev_history = self.state.units.get(unit).cloned();
         let history = self.state.units.entry(unit.to_string()).or_default();
-        history.attempts_unix.retain(|&ts| ts >= window_start);
+        history.attempts_unix.retain(|&ts| ts > window_start);
 
         if history.circuit_open_until_unix > now_unix {
             return HealAdmission::Rejected(HealOutcome::CircuitBreakerOpen {

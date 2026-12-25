@@ -1063,16 +1063,22 @@ fn spawn_heal_task<E: ServiceExecutor + 'static>(
         } else {
             "Manual heal"
         };
-        if let Some(expected_gen) = expected_generation
-            && !coordinator
-                .lock()
-                .await
-                .is_generation_current(&unit, expected_gen)
-        {
-            info!(unit = %unit, "Skipping stale auto-heal task after newer state transition");
-            return;
-        }
+        // Hold `coordinator` across `healer.admit_heal` (strict lock order: `coordinator` ->
+        // `healer`) so a concurrent `ServiceRecovered` invalidation cannot interleave between
+        // generation validation and permit admission. Both locks are dropped before `execute_permit`
+        // performs any async restart or verification I/O.
         let (admission, executor, check_timeout) = {
+            let coord_guard = if expected_generation.is_some() {
+                Some(coordinator.lock().await)
+            } else {
+                None
+            };
+            if let (Some(expected_gen), Some(coord)) = (expected_generation, coord_guard.as_ref())
+                && !coord.is_generation_current(&unit, expected_gen)
+            {
+                info!(unit = %unit, "Skipping stale auto-heal task after newer state transition");
+                return;
+            }
             let mut guard = healer.lock().await;
             (
                 guard.admit_heal(&unit),
@@ -1087,7 +1093,10 @@ fn spawn_heal_task<E: ServiceExecutor + 'static>(
 
         let retry_delay_secs = if automatic {
             match &outcome {
-                HealOutcome::CoolingDown { retry_after_secs } => Some((*retry_after_secs).max(1)),
+                HealOutcome::CoolingDown { retry_after_secs }
+                | HealOutcome::CircuitBreakerOpen {
+                    retry_after_secs, ..
+                } => Some((*retry_after_secs).max(1)),
                 HealOutcome::RestartFailed { .. } | HealOutcome::RestartedUnstable { .. } => {
                     Some(healer.lock().await.remaining_backoff_secs(&unit))
                 }
@@ -1780,5 +1789,159 @@ mod tests {
             saw_verified,
             "expected attempt #2 success alert after transient RestartFailed"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_heal_resumes_after_circuit_breaker_pause_expires() {
+        #[derive(Clone)]
+        struct BreakerRecoveryExecutor {
+            restarts: Arc<AtomicUsize>,
+        }
+
+        impl ServiceExecutor for BreakerRecoveryExecutor {
+            fn restart_unit<'a>(
+                &'a self,
+                _unit: &'a str,
+                _timeout: Duration,
+            ) -> crate::healer::BoxFuture<'a, crate::healer::ExecOutcome> {
+                let n = self.restarts.fetch_add(1, Ordering::SeqCst) + 1;
+                let res = if n == 1 {
+                    crate::healer::ExecOutcome::Failed {
+                        code: Some(1),
+                        stderr: "transient outage".to_string(),
+                    }
+                } else {
+                    crate::healer::ExecOutcome::Success
+                };
+                Box::pin(async move { res })
+            }
+
+            fn unit_state<'a>(
+                &'a self,
+                _unit: &'a str,
+                _timeout: Duration,
+            ) -> crate::healer::BoxFuture<'a, UnitState> {
+                let n = self.restarts.load(Ordering::SeqCst);
+                let state = if n >= 2 {
+                    UnitState::Active
+                } else {
+                    UnitState::Inactive
+                };
+                Box::pin(async move { state })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let executor = BreakerRecoveryExecutor {
+            restarts: Arc::clone(&restarts),
+        };
+        let healer_cfg = HealerConfig {
+            auto_heal: true,
+            allowed_heal_units: vec!["nginx.service".to_string()],
+            max_restarts: 1,
+            window_secs: 2,
+            base_backoff_secs: 1,
+            max_backoff_secs: 2,
+            command_timeout_secs: 5,
+            verify_delay_secs: 0,
+            state_path: Some(dir.path().join("healer-state.toml")),
+        };
+        let healer = Arc::new(Mutex::new(Healer::with_executor(healer_cfg, executor)));
+        let coordinator = Arc::new(Mutex::new(AutoHealCoordinator::default()));
+        let alerts = AlertDispatcher::recording();
+
+        let generation = coordinator.lock().await.on_service_down("nginx.service");
+        spawn_heal_task(
+            Arc::clone(&healer),
+            Arc::clone(&coordinator),
+            alerts.clone(),
+            "nginx.service".to_string(),
+            true,
+            Some(generation),
+        );
+
+        // Attempt #1 fails, attempt after 1s trips CircuitBreakerOpen (pause ~1s), and after
+        // breaker pause expires, attempt #2 runs automatically and succeeds.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while restarts.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            2,
+            "auto-heal must resume after CircuitBreakerOpen pause expires"
+        );
+
+        let alert_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_open = false;
+        let mut saw_recovered = false;
+        while tokio::time::Instant::now() < alert_deadline && !(saw_open && saw_recovered) {
+            let guard = alerts.state.lock().await;
+            saw_open = guard.items.iter().any(|item| {
+                item.msg
+                    .contains("Circuit breaker OPEN for `nginx.service`")
+            });
+            saw_recovered = guard
+                .items
+                .iter()
+                .any(|item| item.msg.contains("Auto-heal succeeded for `nginx.service`"));
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_open, "circuit breaker should open after max_restarts=1");
+        assert!(
+            saw_recovered,
+            "auto-heal must succeed once circuit breaker pause expires"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_before_admission_prevents_obsolete_auto_heal_permit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let executor = ScriptedExecutor {
+            states: Arc::new(std::sync::Mutex::new(VecDeque::from([UnitState::Active]))),
+            restarts: Arc::clone(&restarts),
+        };
+        let healer_cfg = HealerConfig {
+            auto_heal: true,
+            allowed_heal_units: vec!["nginx.service".to_string()],
+            max_restarts: 3,
+            window_secs: 600,
+            base_backoff_secs: 1,
+            max_backoff_secs: 5,
+            command_timeout_secs: 5,
+            verify_delay_secs: 0,
+            state_path: Some(dir.path().join("healer-state.toml")),
+        };
+        let healer = Arc::new(Mutex::new(Healer::with_executor(healer_cfg, executor)));
+        let coordinator = Arc::new(Mutex::new(AutoHealCoordinator::default()));
+        let alerts = AlertDispatcher::recording();
+
+        let generation = coordinator.lock().await.on_service_down("nginx.service");
+        // Hold coordinator lock while spawning the obsolete task, invalidate via recovery, then
+        // release the lock so the task must observe the updated generation atomically before admit.
+        {
+            let mut coord = coordinator.lock().await;
+            spawn_heal_task(
+                Arc::clone(&healer),
+                Arc::clone(&coordinator),
+                alerts.clone(),
+                "nginx.service".to_string(),
+                true,
+                Some(generation),
+            );
+            tokio::task::yield_now().await;
+            coord.on_service_recovered("nginx.service");
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "obsolete auto-heal task must not obtain a permit once recovery invalidated generation"
+        );
+        assert!(alerts.state.lock().await.items.is_empty());
     }
 }

@@ -281,7 +281,7 @@ pub struct LogTailer {
     #[cfg(unix)]
     last_skipped_identity: Option<(u64, u64)>,
     #[cfg(not(unix))]
-    warned_skipped_while_full: bool,
+    last_skipped_handle: Option<same_file::Handle>,
 }
 
 impl LogTailer {
@@ -298,7 +298,7 @@ impl LogTailer {
             #[cfg(unix)]
             last_skipped_identity: None,
             #[cfg(not(unix))]
-            warned_skipped_while_full: false,
+            last_skipped_handle: None,
         }
     }
 
@@ -593,7 +593,7 @@ impl LogTailer {
                 #[cfg(unix)]
                 &mut self.last_skipped_identity,
                 #[cfg(not(unix))]
-                &mut self.warned_skipped_while_full,
+                &mut self.last_skipped_handle,
             )?;
             if skipped_new_gen {
                 self.skipped_rotations = self.skipped_rotations.saturating_add(1);
@@ -628,7 +628,7 @@ impl LogTailer {
         }
         #[cfg(not(unix))]
         {
-            self.warned_skipped_while_full = false;
+            self.last_skipped_handle = None;
         }
 
         match probe_replacement_for(&self.path, newest) {
@@ -761,14 +761,13 @@ fn probe_replacement_for(
 fn probe_skipped_when_full(
     path: &Path,
     newest: &TrackedFile,
-    warned_skipped_while_full: &mut bool,
+    last_skipped_handle: &mut Option<same_file::Handle>,
 ) -> std::io::Result<bool> {
-    if let Some(candidate) = probe_replacement_for(path, newest)? {
-        drop(candidate);
-        if !*warned_skipped_while_full {
-            *warned_skipped_while_full = true;
-            return Ok(true);
-        }
+    if let Some(candidate) = probe_replacement_for(path, newest)?
+        && last_skipped_handle.as_ref() != Some(&candidate.handle)
+    {
+        *last_skipped_handle = Some(candidate.handle);
+        return Ok(true);
     }
     Ok(false)
 }
@@ -1261,16 +1260,38 @@ mod tests {
         }
         assert_eq!(tailer.handles.len(), MAX_QUEUED_ROTATIONS);
 
-        // Create a distinct unseen generation at `path` while the queue is full.
-        std::fs::write(&path, "unseen\n").expect("write unseen generation");
+        // Create a distinct unseen generation I at `path` while the queue is full.
+        std::fs::write(&path, "unseen_i\n").expect("write unseen generation I");
         let enqueued = tailer
             .probe_and_enqueue_replacement()
-            .expect("probe while full");
+            .expect("probe generation I while full");
         assert!(!enqueued);
         assert_eq!(tailer.handles.len(), MAX_QUEUED_ROTATIONS);
         assert_eq!(
             tailer.skipped_rotations, 1,
-            "skipped generation while queue is full must be explicitly counted"
+            "skipped generation I while queue is full must be explicitly counted"
+        );
+
+        // Repeated probe of the SAME generation I must not double-count.
+        assert!(
+            !tailer
+                .probe_and_enqueue_replacement()
+                .expect("repeat probe generation I")
+        );
+        assert_eq!(tailer.skipped_rotations, 1);
+
+        // Rotate I -> J while the queue is STILL full; J must increment `skipped_rotations` to 2.
+        let rotated_i = dir.path().join("auth.log.skipped_i");
+        std::fs::rename(&path, &rotated_i).expect("rotate skipped I");
+        std::fs::write(&path, "unseen_j\n").expect("write unseen generation J");
+        assert!(
+            !tailer
+                .probe_and_enqueue_replacement()
+                .expect("probe generation J while full")
+        );
+        assert_eq!(
+            tailer.skipped_rotations, 2,
+            "second unseen generation J while queue is full must increment skipped_rotations"
         );
     }
 
