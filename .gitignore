@@ -1,15 +1,36 @@
+# Rust build artifacts
 /target
 **/*.rs.bk
-# Privacy
+
+# Environment secrets and runtime state
 .env
+.env.*
+!.env.example
+*.env
+autobuddy.env
+autobuddy.state.toml
 auth.log
 build.log
-.agents/
+
+# Local installers and scratch binaries
+rustup-init.exe
+*.exe
+
+# Editor, OS, and AI assistant metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
 .agent/
+.agents/
 .claude/
-.graphify_detect.json
+.cursor/
 .kiro/
 .windsurf/
-
-# vscode AI rules
-.github\instructions\codacy.instructions.md
+.planning/
+" .planning/"
+skills/
+skills-lock.json
+package-lock.json
+.graphify_detect.json
+.graphify_python

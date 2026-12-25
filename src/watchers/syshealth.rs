@@ -1,41 +1,54 @@
 use crate::event::Event;
-use crate::watchers::Watcher;
-use async_trait::async_trait;
-use sysinfo::System;
+use crate::telemetry::TelemetryCollector;
+use crate::watchers::{Watcher, WatcherFuture};
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::{self, Duration};
+use tracing::{debug, error};
 
-pub struct SysHealthWatcher;
+pub struct SysHealthWatcher {
+    pub interval: Duration,
+    pub disk_mounts: Vec<String>,
+}
 
-#[async_trait]
 impl Watcher for SysHealthWatcher {
     fn name(&self) -> &'static str {
         "syshealth"
     }
 
-    async fn run(&self, tx: mpsc::Sender<Event>) -> anyhow::Result<()> {
-        let mut sys = System::new_all();
-        let mut interval = time::interval(Duration::from_secs(30));
+    fn run<'a>(&'a self, tx: mpsc::Sender<Event>) -> WatcherFuture<'a> {
+        Box::pin(async move {
+            let mut collector = TelemetryCollector::new()?;
+            // Wait the minimum CPU sampling interval once so the first reading is accurate.
+            tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
 
-        loop {
-            interval.tick().await;
-            sys.refresh_all();
+            let mut ticker = tokio::time::interval(self.interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            let cpu_usage = sys.global_cpu_info().cpu_usage();
-            let ram_usage = (sys.used_memory() as f32 / sys.total_memory() as f32) * 100.0;
-            
-            let event = Event::SysHealth {
-                cpu_pct: cpu_usage,
-                ram_pct: ram_usage,
-                disk_pct: 0.0,
-            };
+            loop {
+                ticker.tick().await;
+                let snapshot = collector.sample(&self.disk_mounts);
+                debug!(
+                    cpu_pct = snapshot.cpu_pct,
+                    ram_pct = snapshot.ram_pct,
+                    disk_pct = snapshot.max_disk_pct,
+                    disk_mount = ?snapshot.max_disk_mount,
+                    "Sampled system health"
+                );
 
-            if let Err(e) = tx.send(event).await {
-                eprintln!("Failed to send SysHealth event: {}", e);
-                break;
+                let event = Event::SysHealth {
+                    cpu_pct: snapshot.cpu_pct,
+                    ram_pct: snapshot.ram_pct,
+                    disk_pct: snapshot.max_disk_pct,
+                    disk_mount: snapshot.max_disk_mount,
+                };
+
+                if let Err(err) = tx.send(event).await {
+                    error!(error = %err, "SysHealthWatcher channel closed");
+                    break;
+                }
             }
-        }
 
-        Ok(())
+            Ok(())
+        })
     }
 }

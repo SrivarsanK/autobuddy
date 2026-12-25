@@ -1,17 +1,26 @@
 [Unit]
-Description=autobuddy system monitoring daemon
-After=network.target
+Description=autobuddy system watchdog and allowlisted self-healer
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=notify
-ExecStart=/usr/local/bin/autobuddy
+EnvironmentFile=/etc/autobuddy/autobuddy.env
+ExecStart=/usr/local/bin/autobuddy run --config /etc/autobuddy/autobuddy.toml
 WorkingDirectory=/etc/autobuddy
+StateDirectory=autobuddy
 Restart=on-failure
-WatchdogSec=10
+RestartSec=5
+WatchdogSec=15
 
-# Security Hardening (Optional but recommended)
-# PrivateTmp=yes
-# NoNewPrivileges=yes
+# Filesystem and process hardening
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/autobuddy /var/lib/autobuddy
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
 
 [Install]
 WantedBy=multi-user.target
