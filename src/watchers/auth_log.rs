@@ -126,7 +126,8 @@ impl LogTailer {
             refresh_prefix_checkpoint(
                 open_file,
                 &self.path,
-                self.offset,
+                &mut self.offset,
+                &mut self.pending,
                 &mut self.prefix_checkpoint,
             );
         }
@@ -171,7 +172,8 @@ impl LogTailer {
                     refresh_prefix_checkpoint(
                         &mut fresh,
                         &self.path,
-                        self.offset,
+                        &mut self.offset,
+                        &mut self.pending,
                         &mut self.prefix_checkpoint,
                     );
                     self.file = Some(fresh);
@@ -242,7 +244,8 @@ impl LogTailer {
             refresh_prefix_checkpoint(
                 open_file,
                 &self.path,
-                self.offset,
+                &mut self.offset,
+                &mut self.pending,
                 &mut self.prefix_checkpoint,
             );
         }
@@ -337,7 +340,8 @@ impl LogTailer {
                     refresh_prefix_checkpoint(
                         &mut fresh,
                         &self.path,
-                        self.offset,
+                        &mut self.offset,
+                        &mut self.pending,
                         &mut self.prefix_checkpoint,
                     );
                     self.file = Some(fresh);
@@ -381,15 +385,29 @@ fn read_prefix_checkpoint(file: &mut File, offset: u64) -> std::io::Result<Vec<u
 
 /// Refreshes the bounded prefix checkpoint after records have already been drained,
 /// never discarding collected lines if a concurrent truncation races the checkpoint read.
+/// When checkpoint capture reaches EOF (meaning the file was truncated before the saved
+/// offset), invalidates the resume offset so the next poll reads rewritten records from 0.
 fn refresh_prefix_checkpoint(
     file: &mut File,
     path: &std::path::Path,
-    offset: u64,
+    offset: &mut u64,
+    pending: &mut Vec<u8>,
     checkpoint: &mut Vec<u8>,
 ) {
-    if checkpoint.len() < CHECKPOINT_BYTES && offset > checkpoint.len() as u64 {
-        match read_prefix_checkpoint(file, offset) {
+    if checkpoint.len() < CHECKPOINT_BYTES && *offset > checkpoint.len() as u64 {
+        match read_prefix_checkpoint(file, *offset) {
             Ok(cp) => *checkpoint = cp,
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "Log truncated before prefix checkpoint capture; invalidating saved offset while preserving collected lines"
+                );
+                *offset = 0;
+                pending.clear();
+                checkpoint.clear();
+                let _ = file.seek(SeekFrom::Start(0));
+            }
             Err(err) => {
                 debug!(
                     path = %path.display(),
@@ -746,6 +764,44 @@ mod tests {
         );
         assert!(recovered[0].contains("198.51.100.1"));
         assert!(recovered[1].contains("198.51.100.2"));
+    }
+
+    #[test]
+    fn checkpoint_refresh_eof_invalidates_saved_offset_so_rewritten_records_are_not_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.log");
+        let rec0 = "Dec 24 00:00:01 h sshd[1]: Accepted password for orig_u from 10.0.0.1\n";
+        std::fs::write(&path, rec0).expect("write initial");
+
+        let mut file = File::open(&path).expect("open");
+        let mut offset = 0u64;
+        let mut pending = Vec::new();
+        let mut checkpoint = Vec::new();
+        let mut drained = Vec::new();
+        read_available_lines(&mut file, &mut offset, &mut pending, &mut drained).expect("drain");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(offset, rec0.len() as u64);
+
+        // Truncate file to 0 right before checkpoint capture to trigger UnexpectedEof.
+        std::fs::write(&path, "").expect("truncate to empty");
+        refresh_prefix_checkpoint(&mut file, &path, &mut offset, &mut pending, &mut checkpoint);
+        assert_eq!(
+            offset, 0,
+            "EOF during checkpoint capture must invalidate saved offset"
+        );
+        assert!(checkpoint.is_empty());
+
+        // Write two rewritten records whose combined length exceeds the previous offset.
+        let rec1 = "Dec 24 00:01:01 h sshd[2]: Failed password for root from 198.51.100.10\n";
+        let rec2 = "Dec 24 00:01:02 h sshd[3]: Failed password for admin from 198.51.100.11\n";
+        std::fs::write(&path, format!("{rec1}{rec2}")).expect("rewrite two records");
+
+        let mut next_lines = Vec::new();
+        read_available_lines(&mut file, &mut offset, &mut pending, &mut next_lines)
+            .expect("read rewritten");
+        assert_eq!(next_lines.len(), 2, "both rewritten records must be read");
+        assert!(next_lines[0].contains("198.51.100.10"));
+        assert!(next_lines[1].contains("198.51.100.11"));
     }
 
     #[cfg(unix)]

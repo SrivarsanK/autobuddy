@@ -192,15 +192,14 @@ restore_from_durable_backup() {
 
   # Remove any persistent boot-start enablement introduced by cutover BEFORE restoring
   # `$SERVICE_FILE`, so `systemctl disable` can never remove a restored `linked` or `masked`
-  # unit symlink (even across repeated `--rollback` runs). Only run `disable` when cutover
-  # left the unit persistently `enabled`, and record any failure in `rc` so the durable backup
-  # is retained instead of declaring a clean rollback.
+  # unit symlink (even across repeated `--rollback` runs). If `disable` fails, abort BEFORE
+  # restoring `$SERVICE_FILE` so a restored mask cannot hide unfinished link cleanup on retry.
   local cur_enable_state
   cur_enable_state="$(systemctl is-enabled autobuddy 2>/dev/null || true)"
   if [[ "$old_enable_state" != "enabled" && "$cur_enable_state" == "enabled" ]]; then
     if ! sudo systemctl disable autobuddy >/dev/null 2>&1; then
-      echo "Error: failed to remove cutover boot-start enablement for autobuddy during rollback" >&2
-      rc=1
+      echo "Error: failed to remove cutover boot-start enablement for autobuddy; aborting rollback before restoring unit so retry can finish cleanup." >&2
+      return 1
     fi
   fi
 
